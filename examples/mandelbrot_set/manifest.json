@@ -60,6 +60,8 @@
   ],
   "verification_contract": {
     "equivalence_mode": "exact_equality",
+    "numeric_domain": "complex",
+    "precision": "float64",
     "float_precision": "float64",
     "rtol": 1e-12,
     "atol": 1e-14,

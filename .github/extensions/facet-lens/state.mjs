@@ -260,11 +260,14 @@ function listSealedSpecs(wsRoot) {
                 break;
             }
         }
+        const vcEntry = man.verification_contract && typeof man.verification_contract === "object" ? man.verification_contract : {};
         entries.push({
             slug,
             dirPath,
             title: String(man.concept_name || map.concept_name || slug),
             domain: String(man.domain_category || "Engineering Specification"),
+            numericDomain: String(vcEntry.numeric_domain || "real"),
+            precision: String(vcEntry.precision || vcEntry.float_precision || "float64"),
             sourceLabel: String(sr.title || sr.doi_or_url || ""),
             year: sr.year ? String(sr.year) : "",
             obligationCount: obls.length,
@@ -763,8 +766,10 @@ export function buildWorkspaceSnapshot(workspaceRoot, prefsInput = null) {
         activeSlug: activeSlug || "workspace",
         conceptTitle: String(manData.concept_name || mapData.concept_name || inferredConceptTitle || (activeSlug || "Facet Specification Studio")),
         domainCategory: String(manData.domain_category || "Specification-Driven Engineering"),
+        numericDomain: String(vc.numeric_domain || "real"),
+        precision: String(vc.precision || vc.float_precision || "float64"),
         groundingLabel,
-        precisionLabel: `${vc.precision || "float64"} · ${vc.rtol ?? "1e-07"}`,
+        precisionLabel: `${vc.numeric_domain || "real"} · ${vc.precision || vc.float_precision || "float64"} · ${vc.rtol ?? "1e-07"}`,
         atolLabel: String(vc.atol ?? "1e-09"),
         rtolLabel: String(vc.rtol ?? "1e-07"),
         passSummary: obligations.length > 0 ? `${obligations.filter((o) => o.verdict === "PASS").length} / ${obligations.length} PASS` : "Pending",

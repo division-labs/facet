@@ -20,5 +20,5 @@ Ground equations, citations, and caller interfaces in verified sources, authorin
 ## Behavioral Anchors
 - Adaptive Thought Efficiency (LOW): Think concisely at low depth without drafting candidate tables or JSON payloads before reading sources or calling tools.
 - Create new deliverables once via create(path, file_text) (passing "path" first), and apply local/rewind revisions via scoped edit without deleting artifacts.
-- Preserve source constants and caller signatures verbatim, propagate <uncertain>/<illegible/> tags into ambiguities + assumption status, and conclude with your ## Subagent Handshake Receipt.
+- Preserve source constants and caller signatures verbatim, default to real + float64 unless complex numbers or another precision are intrinsic to the specification or requested, propagate <uncertain>/<illegible/> tags into ambiguities + assumption status, and conclude with your ## Subagent Handshake Receipt.
 """

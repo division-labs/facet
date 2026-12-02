@@ -25,7 +25,7 @@
 | :--- | :--- | :--- |
 | `raw-zeroshot` | Official single-turn `SciCode` prompt per substep on the local Engineer model (`gemma4:26b-a4b-it-q8_0` or user-configured tag). | No |
 | `raw-self-refine` | Official `SciCode` prompt + local AST/import/signature verification and self-repair turn per substep. | No |
-| `facet-pipeline` | Full two-tier `S1 -> S5` `@Facet` cleanroom pipeline (`autonomous-batch`, `"allow_web_research": false` direct `STAGE_1` genesis, `AST-1..AST-4d` + foreign-key + stub-`mypy` deterministic gates, `s2_s3_selective_hydration` Cleanroom-redacted S2/S3 hydration, bounded `3/3` `@Engineer` smoke probes, and `two_phase_post_pytest` Stage 4 4-predicate verification) per substep. | **Yes** (`two_phase_post_pytest` blind pre-`pytest` Cleanroom + `VERIFICATION.md` + `PROVENANCE.json` + bidirectional `MANIFEST_DEFECT`/`MAPPING_DEFECT` spec rewind) |
+| `facet-pipeline` | Full two-tier `S1 -> S5` `@Facet` cleanroom pipeline (`autonomous-batch`, `"allow_web_research": false` direct `STAGE_1` genesis, `AST-1..AST-9` + foreign-key + stub-`mypy` deterministic gates, `s2_s3_selective_hydration` Cleanroom-redacted S2/S3 hydration, bounded `10/10` `@Engineer` smoke probes, and `two_phase_post_pytest` Stage 4 4-predicate verification) per substep. | **Yes** (`two_phase_post_pytest` blind pre-`pytest` Cleanroom + `VERIFICATION.md` + `PROVENANCE.json` + bidirectional `MANIFEST_DEFECT`/`MAPPING_DEFECT` spec rewind) |
 
 ---
 

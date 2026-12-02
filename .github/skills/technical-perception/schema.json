@@ -124,7 +124,7 @@
         "required": ["symbol", "domain", "description"],
         "properties": {
           "symbol": { "type": "string", "description": "Symbol or variable name" },
-          "domain": { "type": "string", "description": "e.g., 'Real', 'Complex', 'Matrix[n,n]', 'Positive Integer', 'Probability Space [0,1]', 'Byte Array'" },
+          "domain": { "type": "string", "description": "Default to real domains unless complex is explicitly required: e.g., 'Real', 'Real Vector R^n', 'Matrix[m,n] over R', 'Positive Integer', 'Probability Space [0,1]', 'Byte Array', or 'Complex' (only when source specifies C)" },
           "dimensions": { "type": "string", "description": "Tensor dimensions or physical units (e.g., 'm/s^2', '[batch, seq_len, d_model]')" },
           "role": {
             "type": "string",
@@ -153,7 +153,18 @@
           "enum": ["approximate_tolerance", "exact_equality", "structural_isomorphism", "metamorphic_relation", "state_trace_equivalence"],
           "default": "approximate_tolerance"
         },
-        "precision": { "type": "string", "default": "float64" },
+        "numeric_domain": {
+          "type": "string",
+          "enum": ["real", "real_via_complex", "real_to_complex", "complex_to_real", "complex"],
+          "default": "real",
+          "description": "Scalar field across (input -> internal -> output): 'real' (default, R -> R -> R), 'real_via_complex' (R -> C -> R, real input/output using complex FFT/spectral internals), 'real_to_complex' (R -> C -> C, real input to complex output), 'complex_to_real' (C -> C -> R, complex input to real/discrete output), or 'complex' (C -> C -> C or bidirectional R<->C module)."
+        },
+        "precision": {
+          "type": "string",
+          "enum": ["float64", "float32", "float16", "bfloat16", "int64", "int32", "arbitrary"],
+          "default": "float64",
+          "description": "Arithmetic precision mode: default 'float64' whenever unspecified; honor 'float32', 'float16', 'bfloat16', 'int64', 'int32', or 'arbitrary' whenever the source paper, specification, or user prompt explicitly specifies it (never a numeric rtol literal)."
+        },
         "rtol": { "type": "number", "description": "Relative tolerance for numeric verification" },
         "atol": { "type": "number", "description": "Absolute tolerance for numeric verification" },
         "domain_bounds": {

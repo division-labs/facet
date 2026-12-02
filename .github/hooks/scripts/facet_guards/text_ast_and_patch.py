@@ -33,6 +33,7 @@ import urllib.request
 from .constants_and_context import (
     DEFAULT_CONFIG,
     HOOKS_REPO_ROOT,
+    NUMERIC_DOMAIN_MODES,
     _EMOJI_STRIP_RE,
     _LATEX_N_EXACT_STEMS,
     _LATEX_N_PREFIX_STEMS,
@@ -42,6 +43,11 @@ from .constants_and_context import (
     _PEP508_REQ_RE,
     _TYPOGRAPHIC_LIGATURE_MAP,
     extract_slug_from_file,
+    normalize_numeric_domain_mode,
+    normalize_precision_mode,
+    resolve_manifest_numeric_domain,
+    resolve_manifest_precision,
+    resolve_numeric_dtype_pair,
 )
 from .state_locks_and_seals import (
     load_pipeline_config,
@@ -1123,88 +1129,126 @@ def _format_python_fragment_with_ruff(snippet: str) -> str | None:
     return formatted
 
 
+def _difflib_window_excerpt(disk_lines: list[str], old_str: str, max_lines: int = 100) -> tuple[str, int, int, str] | None:
+    r"""Locate the highest-similarity contiguous line window on disk for JSON, Markdown, or syntax-broken Python edits."""
+    import difflib as _difflib_mod
+
+    if not disk_lines or not old_str.strip():
+        return None
+    old_lns = [ln.strip() for ln in old_str.splitlines() if ln.strip()]
+    if not old_lns:
+        return None
+    win_len = max(3, min(len(old_str.splitlines()) + 6, max_lines, len(disk_lines)))
+    best_score = 0.0
+    best_start = 0
+    best_end = min(len(disk_lines), win_len)
+    target_blob = "\n".join(old_lns)
+    stride = 1 if len(disk_lines) <= 250 else max(1, win_len // 4)
+    for s_i in range(0, max(1, len(disk_lines) - win_len + 1), stride):
+        e_i = min(len(disk_lines), s_i + win_len)
+        cand_blob = "\n".join(ln.strip() for ln in disk_lines[s_i:e_i] if ln.strip())
+        if not cand_blob:
+            continue
+        sc = _difflib_mod.SequenceMatcher(None, target_blob, cand_blob).ratio()
+        if sc > best_score:
+            best_score = sc
+            best_start = s_i
+            best_end = e_i
+    if best_score < 0.28:
+        return None
+    pad_s = max(0, best_start - 3)
+    pad_e = min(len(disk_lines), best_end + 3, pad_s + max(1, max_lines))
+    return (f"lines_{pad_s + 1}_{pad_e}", pad_s + 1, pad_e, "\n".join(disk_lines[pad_s:pad_e]))
+
+
 def extract_on_disk_symbol_excerpt(
     file_path: Path | str,
     old_str: str,
     max_lines: int = 100,
 ) -> tuple[str, int, int, str] | None:
-    r"""Extract the exact current on-disk lines of a uniquely named symbol targeted by a failed ``edit``.
-
-    Args:
-        file_path: Path to the Python module on disk.
-        old_str: Failed ``old_str`` passed to ``edit``.
-        max_lines: Maximum excerpt line count to emit.
-
-    Returns:
-        Tuple ``(symbol_name, start_line_1based, end_line_1based, excerpt_text)``,
-        or ``None`` when no unique symbol definition matches.
-    """
+    r"""Extract the exact current on-disk lines targeted by a failed ``edit`` across Python, JSON, and Markdown files."""
     p = Path(file_path)
-    if p.suffix.lower() != ".py" or not p.is_file() or not old_str:
+    if not p.is_file() or not old_str:
         return None
     try:
         disk_text = p.read_text(encoding="utf-8")
-        tree = ast.parse(disk_text)
-    except (OSError, SyntaxError):
+    except OSError:
         return None
     disk_lines = disk_text.splitlines()
+    if p.suffix.lower() != ".py":
+        return _difflib_window_excerpt(disk_lines, old_str, max_lines=max_lines)
+    try:
+        tree = ast.parse(disk_text)
+    except SyntaxError:
+        return _difflib_window_excerpt(disk_lines, old_str, max_lines=max_lines)
     def_types = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
-    sym_match = re.search(
+    sym_names = re.findall(
         r"^\s*(?:async\s+)?(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b",
         old_str,
         re.MULTILINE,
     )
+    matched_nodes: list[ast.AST] = []
+    for s_nm in sym_names:
+        top_hits = [nd for nd in tree.body if isinstance(nd, def_types) and nd.name == s_nm]
+        hits = top_hits if len(top_hits) == 1 else [
+            nd for nd in ast.walk(tree) if isinstance(nd, def_types) and nd.name == s_nm
+        ]
+        if len(hits) == 1:
+            matched_nodes.append(hits[0])
+    if matched_nodes:
+        s_all = min(
+            min([nd.lineno] + [d.lineno for d in (getattr(nd, "decorator_list", []) or [])])
+            for nd in matched_nodes
+        )
+        e_all = max(int(getattr(nd, "end_lineno", nd.lineno)) for nd in matched_nodes)
+        sym_label = "+".join(dict.fromkeys(str(getattr(nd, "name", "")) for nd in matched_nodes))
+        capped_end = min(e_all, s_all + max(1, max_lines) - 1, len(disk_lines))
+        excerpt = "\n".join(disk_lines[s_all - 1 : capped_end])
+        if capped_end < e_all:
+            excerpt += f"\n# ... ({e_all - capped_end} additional lines up to L{e_all})"
+        return (sym_label, s_all, e_all, excerpt)
+
     node = None
     sym_name = ""
-    if sym_match:
-        sym_name = sym_match.group(1)
-        top_hits = [nd for nd in tree.body if isinstance(nd, def_types) and nd.name == sym_name]
-        matches = top_hits if len(top_hits) == 1 else [
-            nd for nd in ast.walk(tree) if isinstance(nd, def_types) and nd.name == sym_name
-        ]
-        if len(matches) == 1:
-            node = matches[0]
-    if node is None:
-        # Enclosing-AST body-interior fallback when old_str edits inside a function/class body without a def/class header.
-        old_clean_lines = {
+    old_clean_lines = {
+        ln.strip()
+        for ln in old_str.splitlines()
+        if ln.strip() and not ln.strip().startswith("#") and len(ln.strip()) >= 8
+    }
+    common_py_tokens = {
+        "def", "return", "for", "range", "len", "int", "float", "np", "asarray",
+        "zeros", "ones", "float64", "complex128", "int64", "else", "elif", "True",
+        "False", "None", "ValueError",
+    }
+    old_idents = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]{2,}\b", old_str)) - common_py_tokens
+    scored: list[tuple[int, int, ast.AST]] = []
+    for cand_nd in tree.body:
+        if not isinstance(cand_nd, def_types):
+            continue
+        decs_c = getattr(cand_nd, "decorator_list", []) or []
+        s_c = min([cand_nd.lineno] + [d.lineno for d in decs_c])
+        e_c = int(getattr(cand_nd, "end_lineno", cand_nd.lineno))
+        body_slice = "\n".join(disk_lines[s_c - 1 : e_c])
+        cand_lines = {
             ln.strip()
-            for ln in old_str.splitlines()
+            for ln in disk_lines[s_c - 1 : e_c]
             if ln.strip() and not ln.strip().startswith("#") and len(ln.strip()) >= 8
         }
-        common_py_tokens = {
-            "def", "return", "for", "range", "len", "int", "float", "np", "asarray",
-            "zeros", "ones", "float64", "complex128", "int64", "else", "elif", "True",
-            "False", "None", "ValueError",
-        }
-        old_idents = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]{2,}\b", old_str)) - common_py_tokens
-        scored: list[tuple[int, int, ast.AST]] = []
-        for cand_nd in tree.body:
-            if not isinstance(cand_nd, def_types):
-                continue
-            decs_c = getattr(cand_nd, "decorator_list", []) or []
-            s_c = min([cand_nd.lineno] + [d.lineno for d in decs_c])
-            e_c = int(getattr(cand_nd, "end_lineno", cand_nd.lineno))
-            body_slice = "\n".join(disk_lines[s_c - 1 : e_c])
-            cand_lines = {
-                ln.strip()
-                for ln in disk_lines[s_c - 1 : e_c]
-                if ln.strip() and not ln.strip().startswith("#") and len(ln.strip()) >= 8
-            }
-            line_hits = len(old_clean_lines & cand_lines)
-            ident_hits = len(old_idents & set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]{2,}\b", body_slice)))
-            if line_hits >= 1 or ident_hits >= 3:
-                scored.append((line_hits, ident_hits, cand_nd))
-        if scored:
-            scored.sort(key=lambda t: (t[0], t[1]), reverse=True)
-            best = scored[0]
-            runner_up = scored[1] if len(scored) > 1 else (-1, -1, None)
-            if (best[0], best[1]) > (runner_up[0], runner_up[1]) and (
-                best[0] >= 1 or best[1] >= max(3, runner_up[1] + 2)
-            ):
-                node = best[2]
-                sym_name = str(getattr(node, "name", ""))
+        line_hits = len(old_clean_lines & cand_lines)
+        ident_hits = len(old_idents & set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]{2,}\b", body_slice)))
+        if line_hits >= 1 or ident_hits >= 3:
+            scored.append((line_hits, ident_hits, cand_nd))
+    if scored:
+        scored.sort(key=lambda t: (t[0], t[1]), reverse=True)
+        best = scored[0]
+        runner_up = scored[1] if len(scored) > 1 else (-1, -1, None)
+        if (best[0], best[1]) > (runner_up[0], runner_up[1]) and (
+            best[0] >= 1 or best[1] >= max(3, runner_up[1] + 2)
+        ):
+            node = best[2]
+            sym_name = str(getattr(node, "name", ""))
     if node is None:
-        return None
+        return _difflib_window_excerpt(disk_lines, old_str, max_lines=max_lines)
     decs = getattr(node, "decorator_list", []) or []
     start_ln = min([node.lineno] + [d.lineno for d in decs])
     end_ln = int(getattr(node, "end_lineno", node.lineno))
@@ -1213,7 +1257,6 @@ def extract_on_disk_symbol_excerpt(
     if capped_end < end_ln:
         excerpt += f"\n# ... ({end_ln - capped_end} additional lines up to L{end_ln})"
     return (sym_name, start_ln, end_ln, excerpt)
-
 
 def extract_ast_fault_cone_slice(
     file_path: Path | str,
@@ -1556,6 +1599,22 @@ def format_gemma_json_artifact(raw_text):
     if ctrl_issues:
         return ("", None, "; ".join(ctrl_issues))
 
+    if isinstance(parsed, dict):
+        vc_fmt = parsed.get("verification_contract")
+        if isinstance(vc_fmt, dict):
+            if vc_fmt.get("numeric_domain") is not None:
+                norm_nd_fmt = normalize_numeric_domain_mode(vc_fmt.get("numeric_domain"))
+                if norm_nd_fmt is not None:
+                    vc_fmt["numeric_domain"] = norm_nd_fmt
+            if vc_fmt.get("precision") is not None:
+                norm_pr_fmt = normalize_precision_mode(vc_fmt.get("precision"))
+                if norm_pr_fmt is not None:
+                    vc_fmt["precision"] = norm_pr_fmt
+        if parsed.get("numeric_domain") is not None and "public_interface" in parsed:
+            norm_map_nd = normalize_numeric_domain_mode(parsed.get("numeric_domain"))
+            if norm_map_nd is not None:
+                parsed["numeric_domain"] = norm_map_nd
+
     formatted = json.dumps(parsed, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
     return (formatted, parsed, None)
 
@@ -1713,12 +1772,18 @@ def _promote_latex_docstrings_to_raw(py_source: str) -> str:
     return "".join(lines)
 
 
-def _format_numbered_remediation_excerpt(file_path: Path, max_lines: int = 28) -> str:
-    """Format a compact 1-based line-numbered excerpt for scoped-edit remediation hints.
+def _format_numbered_remediation_excerpt(
+    file_path: Path,
+    max_lines: int = 28,
+    error_hints: list[str] | None = None,
+) -> str:
+    r"""Format a compact 1-based line-numbered excerpt centered on offending lines for scoped-edit remediation hints.
 
     Args:
         file_path: Existing text/JSON/Python artifact on disk.
         max_lines: Maximum number of lines to render inline.
+        error_hints: Optional validation error messages used to locate and
+            include offending line windows beyond ``max_lines``.
 
     Returns:
         Numbered code block excerpt, or ``""`` if the file is missing or empty.
@@ -1733,10 +1798,55 @@ def _format_numbered_remediation_excerpt(file_path: Path, max_lines: int = 28) -
     if not raw_lines:
         return ""
     nl = chr(10)
-    shown = raw_lines[:max_lines]
-    numbered = nl.join(f"{idx + 1:3d} | {ln}" for idx, ln in enumerate(shown))
-    suffix = f"{nl}... ({len(raw_lines) - max_lines} more line(s))" if len(raw_lines) > max_lines else ""
-    return f"Current file on disk ({file_path.name}, {len(raw_lines)} line(s) — preserved for scoped 'edit'):{nl}{numbered}{suffix}"
+    total = len(raw_lines)
+    if total <= max_lines:
+        numbered = nl.join(f"{idx + 1:3d} | {ln}" for idx, ln in enumerate(raw_lines))
+        return f"Current file on disk ({file_path.name}, {total} line(s) — preserved for scoped 'edit'):{nl}{numbered}"
+
+    focus_idx: int | None = None
+    if error_hints:
+        joined_err = " ".join(str(e) for e in error_hints)
+        m_ln = re.search(r"\b[Ll]ine\s+(\d+)\b", joined_err)
+        if m_ln:
+            cand_ln = int(m_ln.group(1)) - 1
+            if 0 <= cand_ln < total:
+                focus_idx = cand_ln
+        if focus_idx is None:
+            tokens: list[str] = []
+            for tok in re.findall(r"'([A-Za-z0-9_.\-\\]+)'", joined_err):
+                if len(tok) >= 3 and tok not in ("===", "==", "eval", "exact", "real", "float64", "float32", "approximate_tolerance"):
+                    tokens.append(tok)
+            for key_kw in ("verification_obligations", "operation_mappings", "type_mappings", "precondition_assertions", "verification_contract"):
+                if key_kw in joined_err and key_kw not in tokens:
+                    tokens.append(key_kw)
+            for tok in tokens:
+                for i_ln, ln_txt in enumerate(raw_lines):
+                    if tok in ln_txt and i_ln >= max_lines - 4:
+                        focus_idx = i_ln
+                        break
+                if focus_idx is not None:
+                    break
+
+    head_n = 8 if focus_idx is not None else max(16, max_lines - 10)
+    head_part = [f"{idx + 1:3d} | {raw_lines[idx]}" for idx in range(min(head_n, total))]
+    if focus_idx is not None:
+        win_budget = max(12, max_lines - head_n)
+        w_start = max(head_n, focus_idx - (win_budget // 3))
+        w_end = min(total, w_start + win_budget)
+        w_start = max(head_n, w_end - win_budget)
+    else:
+        tail_n = max(8, max_lines - head_n)
+        w_start = max(head_n, total - tail_n)
+        w_end = total
+
+    parts: list[str] = list(head_part)
+    if w_start > head_n:
+        parts.append(f"... ({w_start - head_n} line(s) omitted) ...")
+    parts.extend(f"{idx + 1:3d} | {raw_lines[idx]}" for idx in range(w_start, w_end))
+    if w_end < total:
+        parts.append(f"... ({total - w_end} more line(s))")
+    body = nl.join(parts)
+    return f"Current file on disk ({file_path.name}, {total} line(s) — preserved for scoped 'edit'):{nl}{body}"
 
 
 def validate_requirements_txt(req_text):
@@ -2107,13 +2217,31 @@ def validate_python_ast(py_path):
         diagnostics.append("Missing module-level docstring with literature citation.")
     else:
         doc_lower = module_doc.lower()
-        has_citation = any(
-            k in doc_lower
-            for k in [
-                "implements", "eq.", "equation", "page", "section", "rfc", "doi", "arxiv",
-                "theorem", "http", "references", "proc.", "journal", "vol.", "isbn", "chapter"
-            ]
-        ) or bool(re.search(r"\b(18|19|20)\d{2}\b", doc_lower))
+        has_citation = (
+            any(
+                k in doc_lower
+                for k in [
+                    "implements", "eq.", "equation", "page", "section", "rfc", "doi", "arxiv",
+                    "theorem", "http", "references", "proc.", "journal", "vol.", "isbn", "chapter",
+                    "specification", "prompt://user_request",
+                ]
+            )
+            or bool(re.search(r"\b(?:18|19|20)\d{2}\b", doc_lower))
+            or bool(re.search(r"\bspec-\d+\b", doc_lower))
+        )
+        if not has_citation:
+            man_cand = py_path.parent / "manifest.json"
+            if man_cand.is_file():
+                try:
+                    mj_doc = json.loads(man_cand.read_text(encoding="utf-8"))
+                    sr_doc = mj_doc.get("source_reference") if isinstance(mj_doc.get("source_reference"), dict) else {}
+                    for cand_title in (sr_doc.get("title"), mj_doc.get("concept_name")):
+                        t_clean = str(cand_title or "").strip().lower()
+                        if len(t_clean) >= 6 and t_clean[:24] in doc_lower:
+                            has_citation = True
+                            break
+                except Exception:
+                    pass
         if not has_citation:
             diagnostics.append("Module docstring lacks literature citation (e.g. 'Implements Eq. (X.Y), Page Z of ...').")
 
@@ -2331,6 +2459,31 @@ def validate_verification_script_ast(py_path, cwd=None):
                             "use moderate finite bounds (e.g. -1e3..1e3) unless manifest.json explicitly declares wider domain_bounds."
                         )
 
+        # AST-5b: Enforce finite `max_magnitude` and `allow_nan=False, allow_infinity=False` on `st.complex_numbers(...)`
+        is_hyp_complex = isinstance(node, ast.Call) and (
+            (isinstance(node.func, ast.Attribute) and node.func.attr == "complex_numbers")
+            or (isinstance(node.func, ast.Name) and node.func.id == "complex_numbers")
+        )
+        if is_hyp_complex:
+            kw_cx = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+            max_mag_nd = kw_cx.get("max_magnitude")
+            max_mag_missing = max_mag_nd is None or (isinstance(max_mag_nd, ast.Constant) and max_mag_nd.value is None)
+            allow_nan_nd = kw_cx.get("allow_nan")
+            allow_inf_nd = kw_cx.get("allow_infinity")
+            nan_false = isinstance(allow_nan_nd, ast.Constant) and allow_nan_nd.value is False
+            inf_false = isinstance(allow_inf_nd, ast.Constant) and allow_inf_nd.value is False
+            if max_mag_missing or not nan_false or not inf_false:
+                soundness_errors.append(
+                    f"Line {node.lineno} (AST-5b Unbounded Hypothesis complex_numbers()): Specify explicit finite 'max_magnitude' "
+                    "and 'allow_nan=False, allow_infinity=False' on 'st.complex_numbers(...)' (e.g. max_magnitude=1e3, allow_nan=False, allow_infinity=False)."
+                )
+            else:
+                mag_lit = _extract_float_literal(max_mag_nd)
+                if mag_lit is not None and abs(mag_lit) > max_manifest_bound:
+                    soundness_errors.append(
+                        f"Line {node.lineno} (AST-5b): Hypothesis 'complex_numbers()' max_magnitude={mag_lit:g} exceeds well-conditioned range ({max_manifest_bound:g})."
+                    )
+
         # AST-6: Forbid deterministic seed-pinning (`@seed(...)` or `derandomize=True`) that masks stochastic failures
         if isinstance(node, ast.Call):
             is_seed_call = (
@@ -2382,6 +2535,293 @@ def validate_verification_script_ast(py_path, cwd=None):
                 hygiene_warnings.append(
                     f"Line {node.lineno} (AST-4d): Prefer 'np.allclose' / 'np.isclose' over 'math.isclose' when testing NumPy arrays or complex scalars."
                 )
+
+    # --- S56.5 AST Gates: AST-4e (Target Import), AST-4f (Controlled RNG & Aliasing), AST-7 (Tolerance Non-Erosion), AST-8 (Domain Non-Contraction) ---
+    cfg_ast_v = load_pipeline_config(Path(cwd)) if cwd is not None else DEFAULT_CONFIG
+    exps_ast_v = (cfg_ast_v.get("experiments") or {}) if isinstance(cfg_ast_v, dict) else {}
+
+    # AST-4e: Verify workspace target_module stem is imported so Cleanroom never silently tests site-packages
+    if cwd is not None:
+        decl_tm_v = _get_declared_target_module(Path(cwd))
+        if decl_tm_v:
+            decl_stem_v = decl_tm_v[:-3] if decl_tm_v.endswith(".py") else decl_tm_v
+            imported_roots: set[str] = set()
+            for nd_imp in ast.walk(tree):
+                if isinstance(nd_imp, ast.Import):
+                    for al_i in nd_imp.names:
+                        imported_roots.add(al_i.name.split(".")[0])
+                elif isinstance(nd_imp, ast.ImportFrom) and nd_imp.module:
+                    imported_roots.add(nd_imp.module.split(".")[0])
+            if decl_stem_v.isidentifier() and decl_stem_v not in imported_roots and "importlib" not in imported_roots:
+                soundness_errors.append(
+                    f"Target-Module Import Missing (AST-4e): '{Path(py_path).name}' never imports workspace module '{decl_stem_v}' "
+                    f"(from mapping.json target_module='{decl_tm_v}'). Import entrypoints via 'from {decl_stem_v} import ...' so Cleanroom tests verify the workspace implementation rather than external libraries."
+                )
+
+    # AST-4f: Ban unseeded global RNG calls inside @given tests and duplicate stateful RNG calls in binary expressions (e.g. rand() + rand().T)
+    _GLOBAL_RNG_METHODS = frozenset({"rand", "randn", "random", "ranf", "sample", "uniform", "normal", "standard_normal", "randint", "choice", "exponential", "poisson"})
+    def _is_rng_call(nd_r: ast.AST) -> bool:
+        if not isinstance(nd_r, ast.Call) or not isinstance(nd_r.func, ast.Attribute):
+            return False
+        if nd_r.func.attr not in _GLOBAL_RNG_METHODS:
+            return False
+        val_r = nd_r.func.value
+        if isinstance(val_r, ast.Attribute) and val_r.attr == "random" and isinstance(val_r.value, ast.Name) and val_r.value.id in ("np", "numpy"):
+            return True
+        if isinstance(val_r, ast.Name) and val_r.id in ("random", "rng"):
+            return True
+        return False
+
+    def _is_unseeded_global_rng(nd_r: ast.AST) -> bool:
+        if not isinstance(nd_r, ast.Call) or not isinstance(nd_r.func, ast.Attribute):
+            return False
+        if nd_r.func.attr not in _GLOBAL_RNG_METHODS:
+            return False
+        val_r = nd_r.func.value
+        if isinstance(val_r, ast.Attribute) and val_r.attr == "random" and isinstance(val_r.value, ast.Name) and val_r.value.id in ("np", "numpy"):
+            return True
+        if isinstance(val_r, ast.Name) and val_r.id == "random":
+            return True
+        return False
+
+    for fn_nd_r in ast.walk(tree):
+        if isinstance(fn_nd_r, ast.Call):
+            fn_arr_nm = (
+                fn_nd_r.func.id
+                if isinstance(fn_nd_r.func, ast.Name)
+                else (fn_nd_r.func.attr if isinstance(fn_nd_r.func, ast.Attribute) else "")
+            )
+            if fn_arr_nm == "arrays":
+                bad_arr_kws = [
+                    kw_a.arg
+                    for kw_a in (fn_nd_r.keywords or [])
+                    if kw_a.arg in ("allow_nan", "allow_infinity", "allow_subnormal", "min_value", "max_value", "width", "exclude_min", "exclude_max")
+                ]
+                if bad_arr_kws:
+                    soundness_errors.append(
+                        f"Line {fn_nd_r.lineno} (AST-4a Hypothesis arrays() Kwarg Error): 'hypothesis.extra.numpy.arrays(dtype, shape, *, elements=..., fill=..., unique=...)' "
+                        f"does NOT accept {bad_arr_kws} directly (causes runtime TypeError) — pass float bounds inside "
+                        "'elements=st.floats(min_value=-1e3, max_value=1e3, allow_nan=False, allow_infinity=False, allow_subnormal=False)'."
+                    )
+        if isinstance(fn_nd_r, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            is_given_fn = any(
+                (isinstance(d_g, ast.Call) and ((isinstance(d_g.func, ast.Name) and d_g.func.id == "given") or (isinstance(d_g.func, ast.Attribute) and d_g.func.attr == "given")))
+                for d_g in (fn_nd_r.decorator_list or [])
+            )
+            if is_given_fn:
+                for sub_r in ast.walk(fn_nd_r):
+                    if _is_unseeded_global_rng(sub_r):
+                        soundness_errors.append(
+                            f"Line {sub_r.lineno} (AST-4f Uncontrolled Global RNG in @given): '{fn_nd_r.name}' calls unseeded global RNG "
+                            "inside a Hypothesis '@given' test, making counterexamples non-reproducible and unshrinkable. "
+                            "Pass 'seed=st.integers(min_value=0, max_value=2**31 - 1)' in '@given' and bind 'rng = np.random.default_rng(seed)' "
+                            "(using 'rng.standard_normal((n, m))'), or pass 'data=st.data()' with 'data.draw(arrays(np.float64, ...))'."
+                        )
+                        break
+        elif isinstance(fn_nd_r, ast.BinOp) and isinstance(fn_nd_r.op, (ast.Add, ast.Sub, ast.MatMult, ast.Mult)):
+            left_rngs = [x for x in ast.walk(fn_nd_r.left) if _is_rng_call(x)]
+            right_rngs = [x for x in ast.walk(fn_nd_r.right) if _is_rng_call(x)]
+            if left_rngs and right_rngs:
+                soundness_errors.append(
+                    f"Line {fn_nd_r.lineno} (AST-4f Stateful RNG Aliasing): Binary expression calls an RNG generator on both sides "
+                    "(e.g. 'rand(n, n) + rand(n, n).T' draws TWO distinct matrices R1 + R2.T, which is NOT symmetric!). "
+                    "Bind 'M = ...' to a single variable first, then compute '(M + M.T) / 2.0' or 'M.T @ M'."
+                )
+
+    # AST-7: Tolerance Non-Erosion Gate (>10x literal loosening beyond max(manifest_contract, approved_mapping_formal_predicate))
+    if str(exps_ast_v.get("ast7_tolerance_gate", "on")) != "off":
+        man_rtol_v: float | None = None
+        man_atol_v: float | None = None
+        if cwd is not None and (Path(cwd) / "manifest.json").is_file():
+            try:
+                vc_t = json.loads((Path(cwd) / "manifest.json").read_text(encoding="utf-8")).get("verification_contract") or {}
+                if isinstance(vc_t, dict) and vc_t.get("equivalence_mode") == "approximate_tolerance":
+                    if isinstance(vc_t.get("rtol"), (int, float)) and float(vc_t["rtol"]) > 0:
+                        man_rtol_v = float(vc_t["rtol"])
+                    if isinstance(vc_t.get("atol"), (int, float)) and float(vc_t["atol"]) > 0:
+                        man_atol_v = float(vc_t["atol"])
+            except Exception:
+                pass
+        if cwd is not None and (Path(cwd) / "mapping.json").is_file():
+            try:
+                mp_obls_t = json.loads((Path(cwd) / "mapping.json").read_text(encoding="utf-8")).get("verification_obligations") or []
+                for _ob_t in mp_obls_t if isinstance(mp_obls_t, list) else []:
+                    _fp_t = str((_ob_t or {}).get("formal_predicate") or "") if isinstance(_ob_t, dict) else ""
+                    for _m_rt in re.finditer(r"\b(?:rtol|rel_tol)\s*=\s*([0-9]+(?:\.[0-9]*)?(?:[eE][+-]?[0-9]+)?)", _fp_t):
+                        _rv = float(_m_rt.group(1))
+                        if _rv > 0:
+                            man_rtol_v = max(man_rtol_v or 0.0, _rv)
+                    for _m_at in re.finditer(r"\b(?:atol|abs_tol)\s*=\s*([0-9]+(?:\.[0-9]*)?(?:[eE][+-]?[0-9]+)?)", _fp_t):
+                        _av = float(_m_at.group(1))
+                        if _av > 0:
+                            man_atol_v = max(man_atol_v or 0.0, _av)
+            except Exception:
+                pass
+        if man_rtol_v is not None or man_atol_v is not None:
+            for nd_tol in ast.walk(tree):
+                if isinstance(nd_tol, ast.Call):
+                    fn_nm_t = (
+                        nd_tol.func.id
+                        if isinstance(nd_tol.func, ast.Name)
+                        else (nd_tol.func.attr if isinstance(nd_tol.func, ast.Attribute) else "")
+                    )
+                    if fn_nm_t in ("allclose", "isclose", "assert_allclose"):
+                        for kw_t in nd_tol.keywords:
+                            lit_t = _extract_float_literal(kw_t.value)
+                            if lit_t is None or lit_t <= 0:
+                                continue
+                            if kw_t.arg in ("rtol", "rel_tol") and man_rtol_v is not None and lit_t > max(man_rtol_v * 10.01, 1e-12):
+                                soundness_errors.append(
+                                    f"Line {nd_tol.lineno} (AST-7 Tolerance Non-Erosion): Hardcoded {kw_t.arg}={lit_t:g} in '{fn_nm_t}()' "
+                                    f"is >10x looser than approved manifest/mapping contract (rtol={man_rtol_v:g}). "
+                                    "Do NOT weaken test tolerances in verify_*.py to mask failures — create 'AUDIT_FEEDBACK.json' "
+                                    "with failure_classification='MAPPING_DEFECT' or 'IMPLEMENTATION_DEFECT' instead."
+                                )
+                            elif kw_t.arg in ("atol", "abs_tol") and man_atol_v is not None and lit_t > max(man_atol_v * 10.01, 1e-10):
+                                soundness_errors.append(
+                                    f"Line {nd_tol.lineno} (AST-7 Tolerance Non-Erosion): Hardcoded {kw_t.arg}={lit_t:g} in '{fn_nm_t}()' "
+                                    f"is >10x looser than approved manifest/mapping contract (atol={man_atol_v:g}). "
+                                    "Do NOT weaken test tolerances in verify_*.py — create 'AUDIT_FEEDBACK.json' ('MAPPING_DEFECT' / 'IMPLEMENTATION_DEFECT') instead."
+                                )
+
+    # AST-8: Input-Domain Non-Contraction Gate (prevent shrinking @given float spans by >100x vs manifest domain_bounds to mask failures)
+    if str(exps_ast_v.get("ast8_domain_contraction_gate", "on")) != "off" and cwd is not None and (Path(cwd) / "manifest.json").is_file():
+        try:
+            vc_db8 = (json.loads((Path(cwd) / "manifest.json").read_text(encoding="utf-8")).get("verification_contract") or {}).get("domain_bounds") or {}
+            assump_txt8 = ""
+            if (Path(cwd) / "mapping.json").is_file():
+                assump_txt8 = " ".join(str(x) for x in (json.loads((Path(cwd) / "mapping.json").read_text(encoding="utf-8")).get("assumptions") or []))
+            decl_spans8: dict[str, tuple[float, float]] = {}
+            if isinstance(vc_db8, dict):
+                for bk8, bv8 in vc_db8.items():
+                    if isinstance(bv8, list) and len(bv8) == 2 and all(isinstance(x, (int, float)) and math.isfinite(x) for x in bv8):
+                        lo8, hi8 = float(bv8[0]), float(bv8[1])
+                        if hi8 - lo8 >= 1.0 and str(bk8) not in assump_txt8:
+                            decl_spans8[str(bk8)] = (lo8, hi8)
+            if decl_spans8:
+                param_max_spans8: dict[str, tuple[float, int, float, float]] = {}
+                for fn8 in ast.walk(tree):
+                    if isinstance(fn8, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        for dec8 in fn8.decorator_list or []:
+                            if isinstance(dec8, ast.Call) and ((isinstance(dec8.func, ast.Name) and dec8.func.id == "given") or (isinstance(dec8.func, ast.Attribute) and dec8.func.attr == "given")):
+                                for kw8 in dec8.keywords:
+                                    if kw8.arg in decl_spans8 and isinstance(kw8.value, ast.Call):
+                                        f_c8 = kw8.value
+                                        fn_c8 = f_c8.func.id if isinstance(f_c8.func, ast.Name) else (f_c8.func.attr if isinstance(f_c8.func, ast.Attribute) else "")
+                                        if fn_c8 == "floats":
+                                            mn_nd8 = f_c8.args[0] if len(f_c8.args) >= 1 else next((k.value for k in f_c8.keywords if k.arg == "min_value"), None)
+                                            mx_nd8 = f_c8.args[1] if len(f_c8.args) >= 2 else next((k.value for k in f_c8.keywords if k.arg == "max_value"), None)
+                                            mn_v8 = _extract_float_literal(mn_nd8) if mn_nd8 is not None else None
+                                            mx_v8 = _extract_float_literal(mx_nd8) if mx_nd8 is not None else None
+                                            if mn_v8 is not None and mx_v8 is not None and mx_v8 >= mn_v8:
+                                                sp8 = mx_v8 - mn_v8
+                                                prev8 = param_max_spans8.get(kw8.arg)
+                                                if prev8 is None or sp8 > prev8[0]:
+                                                    param_max_spans8[kw8.arg] = (sp8, f_c8.lineno, mn_v8, mx_v8)
+                for pk8, (best_sp8, ln8, mn8, mx8) in param_max_spans8.items():
+                    d_lo8, d_hi8 = decl_spans8[pk8]
+                    d_sp8 = d_hi8 - d_lo8
+                    if best_sp8 < d_sp8 * 0.01:
+                        soundness_errors.append(
+                            f"Line {ln8} (AST-8 Input-Domain Contraction): Hypothesis '@given({pk8}=floats({mn8:g}, {mx8:g}))' "
+                            f"contracts declared manifest domain_bounds [{d_lo8:g}, {d_hi8:g}] (span {d_sp8:g}) by >100x (tested span {best_sp8:g}). "
+                            "Do NOT shrink valid caller input domains to force an ill-conditioned or broken obligation to pass — "
+                            "file 'AUDIT_FEEDBACK.json' ('MAPPING_DEFECT' or 'IMPLEMENTATION_DEFECT') instead."
+                        )
+        except Exception:
+            pass
+
+    # AST-9: 5-Mode Numeric-Domain Cleanroom & Hypothesis Gate (`real` default vs. explicit complex modes)
+    if str(exps_ast_v.get("numeric_domain_gate", "on")) != "off" and cwd is not None and (Path(cwd) / "manifest.json").is_file():
+        nd_mode_s4 = resolve_manifest_numeric_domain(Path(cwd))
+
+        def _is_cx_strategy_or_array_call(nd_s4: ast.AST) -> bool:
+            if not isinstance(nd_s4, ast.Call):
+                return False
+            fn_nm9 = nd_s4.func.id if isinstance(nd_s4.func, ast.Name) else (nd_s4.func.attr if isinstance(nd_s4.func, ast.Attribute) else "")
+            if fn_nm9 == "complex_numbers":
+                return True
+            if fn_nm9 == "arrays":
+                dt_nd9 = nd_s4.args[0] if nd_s4.args else next((kw9.value for kw9 in nd_s4.keywords if kw9.arg == "dtype"), None)
+                if dt_nd9 is not None:
+                    if isinstance(dt_nd9, ast.Name) and dt_nd9.id in ("complex", "complex128", "complex64"):
+                        return True
+                    if isinstance(dt_nd9, ast.Attribute) and dt_nd9.attr in ("complex128", "complex64", "cfloat", "cdouble"):
+                        return True
+                    if isinstance(dt_nd9, ast.Constant) and isinstance(dt_nd9.value, str) and "complex" in dt_nd9.value.lower():
+                        return True
+            return False
+
+        map_accepts_cx_param = False
+        if (Path(cwd) / "mapping.json").is_file():
+            try:
+                mp9 = json.loads((Path(cwd) / "mapping.json").read_text(encoding="utf-8"))
+                eps9 = ((mp9.get("public_interface") or {}) if isinstance(mp9.get("public_interface"), dict) else {}).get("entrypoints") or []
+                for ep9 in eps9 if isinstance(eps9, list) else []:
+                    if isinstance(ep9, dict):
+                        for pm9 in (ep9.get("parameters") or []):
+                            if isinstance(pm9, dict) and "complex" in str(pm9.get("type") or "").lower():
+                                map_accepts_cx_param = True
+                                break
+            except Exception:
+                pass
+
+        prec_mode_s4 = resolve_manifest_precision(Path(cwd))
+        dt_s4 = resolve_numeric_dtype_pair(nd_mode_s4, prec_mode_s4)
+        np_real_s4 = str(dt_s4["np_real_dtype"])
+        np_cx_s4 = str(dt_s4["np_complex_dtype"])
+
+        if nd_mode_s4 == "real":
+            for nd9 in ast.walk(tree):
+                if _is_cx_strategy_or_array_call(nd9):
+                    soundness_errors.append(
+                        f"Line {nd9.lineno} (AST-9 Real-Domain Hypothesis Gate): Complex Hypothesis/array generator prohibited when "
+                        f"manifest.json numeric_domain='real' (R -> R -> R). Use real 'st.floats(...)' and 'arrays(dtype={np_real_s4}, ...)'."
+                    )
+                    break
+                if isinstance(nd9, ast.Import) and any(al9.name == "cmath" for al9 in nd9.names):
+                    soundness_errors.append(f"Line {nd9.lineno} (AST-9 Real-Domain Hypothesis Gate): 'import cmath' prohibited under numeric_domain='real'.")
+                    break
+                if isinstance(nd9, ast.ImportFrom) and nd9.module == "cmath":
+                    soundness_errors.append(f"Line {nd9.lineno} (AST-9 Real-Domain Hypothesis Gate): 'from cmath import ...' prohibited under numeric_domain='real'.")
+                    break
+                if isinstance(nd9, ast.Constant) and isinstance(nd9.value, complex):
+                    soundness_errors.append(
+                        f"Line {nd9.lineno} (AST-9 Real-Domain Hypothesis Gate): Complex literal '{nd9.value!r}' prohibited in verify_*.py "
+                        f"when numeric_domain='real'; test strictly over real {np_real_s4} inputs."
+                    )
+                    break
+                if isinstance(nd9, ast.Attribute) and nd9.attr in ("complex128", "complex64", "cfloat", "cdouble"):
+                    soundness_errors.append(
+                        f"Line {nd9.lineno} (AST-9 Real-Domain Hypothesis Gate): 'np.{nd9.attr}' prohibited under numeric_domain='real'; use '{np_real_s4}'."
+                    )
+                    break
+        elif nd_mode_s4 in ("real_via_complex", "real_to_complex") and not map_accepts_cx_param:
+            for fn9 in ast.walk(tree):
+                if isinstance(fn9, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    decs9 = fn9.decorator_list or []
+                    is_comp9 = any(
+                        (isinstance(d9, ast.Attribute) and d9.attr == "composite")
+                        or (isinstance(d9, ast.Name) and d9.id == "composite")
+                        for d9 in decs9
+                    )
+                    if is_comp9:
+                        for sub9 in ast.walk(fn9):
+                            if _is_cx_strategy_or_array_call(sub9):
+                                soundness_errors.append(
+                                    f"Line {sub9.lineno} (AST-9 Real-Input Hypothesis Gate): '@st.composite' generator '{fn9.name}' draws complex inputs "
+                                    f"under numeric_domain='{nd_mode_s4}', where caller inputs are strictly real. Draw 'st.floats' / '{np_real_s4}' inputs."
+                                )
+                                break
+                    for d9 in decs9:
+                        if isinstance(d9, ast.Call) and ((isinstance(d9.func, ast.Name) and d9.func.id == "given") or (isinstance(d9.func, ast.Attribute) and d9.func.attr == "given")):
+                            for sub9 in ast.walk(d9):
+                                if _is_cx_strategy_or_array_call(sub9):
+                                    soundness_errors.append(
+                                        f"Line {sub9.lineno} (AST-9 Real-Input Hypothesis Gate): '@given' on '{fn9.name}' draws complex caller inputs "
+                                        f"under numeric_domain='{nd_mode_s4}' (caller inputs are strictly real {np_real_s4})."
+                                    )
+                                    break
 
     # --- Phase 3: Signature Typing, Continuous Float-Equality & Unused-Import Hygiene ---
     test_fn_count = 0

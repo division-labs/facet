@@ -1475,6 +1475,8 @@ def format_working_set_denial(
             f" Retrieve external literature via 'web_fetch(url=...)' against Approved Research Domains ({dom_s})"
             + (f" using structured search/lookup endpoints ({hint_s})." if hint_s else ".")
         )
+    if (cwd_p / "SOURCE_OCR.md").is_file():
+        msg += " Visual inputs from promoted folders are ALREADY transcribed in 'SOURCE_OCR.md' — read 'SOURCE_OCR.md' directly without scanning parent directories."
     return msg
 
 

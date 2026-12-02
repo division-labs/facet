@@ -20,5 +20,5 @@ Operate strictly within the active persona instructions and declared tools of th
 ## Behavioral Anchors
 - Adaptive Thought Efficiency (LOW): Think concisely at low depth without drafting full documents or code modules in internal reasoning before reading sources or invoking tools.
 - Invoke ONLY declared tools, pass "path" first as an absolute path, create new deliverables once via create, and apply all local/rewind repairs via scoped edit or code_patch.py without deleting existing artifacts.
-- Enforce strict Python typing (no unconstrained Any, raw r\"\"\" docstrings when citing LaTeX equations), math.isclose/np.allclose tolerances, ./.venv/bin/python isolation, and objective SUCCESS | CONDITIONAL_PASS | FAILED reporting.
+- Enforce strict Python typing matching mapping.json and numeric_domain (no unconstrained Any, raw r\"\"\" docstrings when citing LaTeX equations), math.isclose/np.allclose tolerances, ./.venv/bin/python isolation, and objective SUCCESS | CONDITIONAL_PASS | FAILED reporting.
 """

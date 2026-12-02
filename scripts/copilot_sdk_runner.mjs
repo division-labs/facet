@@ -91,8 +91,12 @@ function parseArgs(argv) {
 function resolveSdkBundlePaths() {
   const candidates = [
     process.env.FACET_COPILOT_SDK_DIR || "",
+    "/Applications/Visual Studio Code.app/Contents/Resources/app/node_modules.asar.unpacked/@microsoft/copilot-sdk-darwin-arm64",
+    "/Applications/Visual Studio Code - Insiders.app/Contents/Resources/app/node_modules.asar.unpacked/@microsoft/copilot-sdk-darwin-arm64",
     "/Applications/Visual Studio Code.app/Contents/Resources/app/node_modules.asar.unpacked/@github/copilot-sdk-darwin-arm64",
     "/Applications/Visual Studio Code - Insiders.app/Contents/Resources/app/node_modules.asar.unpacked/@github/copilot-sdk-darwin-arm64",
+    "/usr/share/code/resources/app/node_modules.asar.unpacked/@microsoft/copilot-sdk-linux-x64",
+    "/usr/share/code/resources/app/node_modules.asar.unpacked/@microsoft/copilot-sdk-linux-arm64",
     "/usr/share/code/resources/app/node_modules.asar.unpacked/@github/copilot-sdk-linux-x64",
     "/usr/share/code/resources/app/node_modules.asar.unpacked/@github/copilot-sdk-linux-arm64",
   ].filter(Boolean);
@@ -293,6 +297,9 @@ async function main() {
       upReq.end(reqBuf);
     });
   });
+  proxy.requestTimeout = 0;
+  proxy.headersTimeout = 0;
+  proxy.keepAliveTimeout = 0;
 
   await new Promise((resolve) => proxy.listen(0, "127.0.0.1", resolve));
   const proxyPort = proxy.address().port;
@@ -430,12 +437,23 @@ async function main() {
     COPILOT_HOME: copilotHome,
     OLLAMA_HOST: `http://127.0.0.1:${proxyPort}`,
   };
-  const client = new sdk.CopilotClient({
-    connection: sdk.RuntimeConnection.forStdio({
-      path: runtimeBin,
-      env: childEnv,
-    }),
-  });
+  const isModernSdk = typeof sdk.RuntimeConnection?.forSpawnedStdio === "function";
+  const client = new sdk.CopilotClient(
+    isModernSdk
+      ? {
+          mode: "coding-agent",
+          runtime: sdk.RuntimeConnection.forSpawnedStdio({
+            path: runtimeBin,
+            env: childEnv,
+          }),
+        }
+      : {
+          connection: sdk.RuntimeConnection.forStdio({
+            path: runtimeBin,
+            env: childEnv,
+          }),
+        }
+  );
 
   let sessionId = "";
   let runtimeVersion = "unknown";
@@ -448,31 +466,46 @@ async function main() {
     const runtimeStatus = await client.getStatus();
     runtimeVersion = String(runtimeStatus?.version || "unknown");
 
-    const sessionOpts = {
-      workingDirectory: wsDir,
-      trustLevel: "session",
-      agentDirectories: [".github/agents"],
-      skillDirectories: [".github/skills"],
-      instructionDirectories: [".github"],
-      enableFileHooks: true,
-      enableSkills: true,
-      model: "ollama-models/gemma4:e4b",
-      agent: "Facet",
-      providers: [
-        {
-          name: "ollama-models",
-          type: "openai",
-          wireApi: "responses",
-          baseUrl: `http://127.0.0.1:${proxyPort}/v1`,
-          apiKey: "ollama",
-        },
-      ],
-      models: modelCatalog,
-      onPermissionRequest: sdk.approveAll,
-    };
-    if (opts.reasoningEffort) {
-      sessionOpts.reasoningEffort = opts.reasoningEffort;
-    }
+    const providerDefs = [
+      {
+        name: "ollama-models",
+        type: "openai",
+        wireApi: "responses",
+        baseUrl: `http://127.0.0.1:${proxyPort}/v1`,
+        apiKey: "ollama",
+      },
+    ];
+    const sessionOpts = isModernSdk
+      ? {
+          workingDirectory: wsDir,
+          model: "ollama-models/gemma4:e4b",
+          filesystem: { trustWorkingDirectory: "session" },
+          agents: { directories: [".github/agents"], selected: "Facet" },
+          skills: { enabled: true, directories: [".github/skills"] },
+          instructions: { directories: [".github"] },
+          hooks: { enableRepositoryHooks: true, directories: [".github/hooks"] },
+          inference: {
+            providers: providerDefs,
+            models: modelCatalog,
+            ...(opts.reasoningEffort ? { reasoningEffort: opts.reasoningEffort } : {}),
+          },
+          permissions: { onRequest: sdk.approveAll },
+        }
+      : {
+          workingDirectory: wsDir,
+          trustLevel: "session",
+          agentDirectories: [".github/agents"],
+          skillDirectories: [".github/skills"],
+          instructionDirectories: [".github"],
+          enableFileHooks: true,
+          enableSkills: true,
+          model: "ollama-models/gemma4:e4b",
+          agent: "Facet",
+          providers: providerDefs,
+          models: modelCatalog,
+          onPermissionRequest: sdk.approveAll,
+          ...(opts.reasoningEffort ? { reasoningEffort: opts.reasoningEffort } : {}),
+        };
 
     const session = await client.createSession(sessionOpts);
     sessionId = session.sessionId;
@@ -513,6 +546,10 @@ async function main() {
         } else if (ev.type === "tool.execution_start" && d.toolName && d.toolName !== "task") {
           const argHint = d.arguments?.path ? path.basename(String(d.arguments.path)) : (d.arguments?.command ? String(d.arguments.command).slice(0, 42) : "");
           process.stderr.write(`[copilot-sdk ${tsShort}]      tool:${d.toolName}(${argHint})\n`);
+        } else if (ev.type === "tool.execution_complete") {
+          if (fs.existsSync(liveSrcEvents) && path.resolve(liveSrcEvents) !== path.resolve(liveDstEvents)) {
+            try { fs.copyFileSync(liveSrcEvents, liveDstEvents); } catch {}
+          }
         }
       });
     }

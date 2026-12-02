@@ -1,12 +1,12 @@
 name: Mosaic / Roadmap Deliverable
-description: Track an implementation deliverable from ROADMAP.md (Milestones 1-4)
+description: Track an implementation deliverable across Mosaic Milestones 1-4
 title: "[M1.x] "
 labels: ["kind/roadmap", "area/facet-lens"]
 body:
   - type: dropdown
     id: milestone_ref
     attributes:
-      label: ROADMAP.md Milestone
+      label: Roadmap Milestone
       options:
         - "Milestone 1 — Port Contracts, Runtime Witnesses & Compound Port-Graph Model"
         - "Milestone 2 — EmbeddingGemma 2 Clustering, 2D MDS & Community Convex Hulls"
@@ -18,7 +18,7 @@ body:
     id: scope
     attributes:
       label: Deliverable Specification
-      description: Concrete data structures, invariants, and primary-literature grounding from `ROADMAP.md`.
+      description: Concrete data structures, invariants, and primary-literature grounding for this milestone item.
     validations:
       required: true
   - type: textarea

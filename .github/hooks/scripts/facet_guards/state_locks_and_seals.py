@@ -147,6 +147,8 @@ def load_pipeline_config(cwd):
                         ev = raw_exp.get(ek)
                         if isinstance(ev, str) and ev in allowed_vals:
                             exp_merged[ek] = ev
+                    if isinstance(raw_exp.get("stage4_max_pytest_strikes"), int) and not isinstance(raw_exp.get("stage4_max_pytest_strikes"), bool) and int(raw_exp["stage4_max_pytest_strikes"]) >= 0:
+                        exp_merged["stage4_max_pytest_strikes"] = int(raw_exp["stage4_max_pytest_strikes"])
                     merged["experiments"] = exp_merged
                 HOOK_CONTEXT.put_config(cfg_path, merged)
                 return copy.deepcopy(merged)

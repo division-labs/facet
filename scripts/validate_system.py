@@ -882,23 +882,53 @@ def validate_static_and_packaging_contracts() -> None:
     print("  [PASS] Templates, presets, install_user_level.py, & build_modelfiles.sh (3-tag/6-tag/stop-guards) verified")
 
     # --- Phase 4: Docs Links, Facet Lens Sidecar, Acyclic DAG & Comment Anti-Drift Gates ---
+    # Enforce that every top-level subfolder in `.github/` contains a descriptive `README.md`
+    # (and that `.github/ISSUE_TEMPLATE/README.md` omits YAML frontmatter so GitHub excludes it from the Issue Chooser).
+    github_top_subdirs = sorted(
+        p for p in (WORKSPACE_ROOT / ".github").iterdir() if p.is_dir() and not p.name.startswith(".")
+    )
+    assert {p.name for p in github_top_subdirs} >= {"ISSUE_TEMPLATE", "agents", "extensions", "hooks", "skills"}
+    for gh_sub in github_top_subdirs:
+        gh_readme = gh_sub / "README.md"
+        assert gh_readme.is_file() and gh_readme.read_text(encoding="utf-8").strip(), (
+            f"Missing or empty README.md in top-level .github subfolder: {gh_sub}"
+        )
+    assert not (WORKSPACE_ROOT / ".github" / "ISSUE_TEMPLATE" / "README.md").read_text(encoding="utf-8").lstrip().startswith("---"), (
+        ".github/ISSUE_TEMPLATE/README.md must not start with YAML frontmatter (prevents GitHub Issue Chooser listing)"
+    )
+
+    tracked_files_proc = subprocess.run(
+        ["git", "ls-files"],
+        cwd=str(WORKSPACE_ROOT),
+        capture_output=True,
+        text=True,
+    )
+    tracked_rel_files = set(tracked_files_proc.stdout.splitlines()) if tracked_files_proc.returncode == 0 else set()
+
     link_re = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
     for doc_rel in [
-        "README.md", "ROADMAP.md", "CHANGELOG.md", "scripts/README.md", "benchmarks/README.md",
+        "README.md", "CHANGELOG.md", "scripts/README.md", "benchmarks/README.md",
         "docs/README.md", "docs/installation.md", "docs/usage-and-workflow.md",
         "docs/customization.md", "docs/architecture.md", "docs/empirical-engineering.md",
         "docs/reference/schemas-and-contracts.md", "docs/reference/hooks-and-guards.md",
+        *[f".github/{p.name}/README.md" for p in github_top_subdirs],
     ]:
         doc_p = WORKSPACE_ROOT / doc_rel
         assert doc_p.is_file(), f"Missing doc: {doc_p}"
-        # Verify that every relative Markdown link resolves to an existing file in the repository.
+        # Verify that every relative Markdown link resolves to an existing git-tracked file or directory.
         for _lbl, lnk in link_re.findall(doc_p.read_text(encoding="utf-8")):
             # Skip external URLs, anchor fragments, and `mailto:` links when checking local file targets.
             if lnk.startswith(("http://", "https://", "#", "mailto:")):
                 continue
             clean_lnk = lnk.split("#")[0]
             if clean_lnk:
-                assert (doc_p.parent / clean_lnk).resolve().exists(), f"Broken link {lnk} in {doc_rel}"
+                target_p = (doc_p.parent / clean_lnk).resolve()
+                assert target_p.exists(), f"Broken link {lnk} in {doc_rel}"
+                if tracked_rel_files and target_p.is_file():
+                    rel_target = target_p.relative_to(WORKSPACE_ROOT.resolve()).as_posix()
+                    assert rel_target in tracked_rel_files, (
+                        f"Relative link {lnk} in {doc_rel} points to untracked/gitignored file '{rel_target}'"
+                    )
 
     hooks_doc = (WORKSPACE_ROOT / "docs" / "reference" / "hooks-and-guards.md").read_text(encoding="utf-8")
     assert not hooks_doc.startswith("_") and "rename_chat" in hooks_doc
@@ -2317,8 +2347,8 @@ def validate_stage_contract_fault_injections() -> None:
         pipeline_guards.handle_subagent_start({"sessionId": "parent-s", "agentId": "child-aud-1", "agentName": "Auditor", "cwd": str(ws)})
         assert pipeline_guards.handle_pre_tool({"cwd": str(ws), "sessionId": "child-aud-1", "toolName": "create", "toolArgs": {"path": str(ws / "mandelbrot.py"), "file_text": "x=1\n"}}).get("permissionDecision") == "deny"
         assert pipeline_guards.handle_pre_tool({"cwd": str(ws), "sessionId": "child-aud-1", "toolName": "bash", "toolArgs": {"command": "echo 'x' > mandelbrot.py"}}).get("permissionDecision") == "deny"
-        # Quoted '>' inside inline python -c (with ./.venv/bin/python and np.array) does NOT false-trigger shell mutation confinement, while >3 probes hit triage cap
-        for _probe_i in range(3):
+        # Quoted '>' inside inline python -c (with ./.venv/bin/python and np.array) does NOT false-trigger shell mutation confinement, while >6 probes hit triage cap
+        for _probe_i in range(6):
             ok_probe = pipeline_guards.handle_pre_tool({
                 "cwd": str(ws), "sessionId": "child-aud-1", "toolName": "bash",
                 "toolArgs": {"command": './.venv/bin/python -c "import numpy as np; arr = np.array([10]); assert arr[0] > 0"'},
@@ -2737,7 +2767,7 @@ def validate_stage_contract_fault_injections() -> None:
                     d_reason = d_out.get("permissionDecisionReason", "")
                     assert d_out.get("permissionDecision") == "deny"
                     if "agentId" not in s_pl:
-                        assert "<hypervisor_directive>" in d_reason and "<checkpoint_briefing>" not in d_reason and term_clause not in d_reason and "[GATEKEEPER" not in d_reason
+                        assert "<hypervisor_directive>" not in d_reason and "<checkpoint_briefing>" not in d_reason and term_clause not in d_reason and "[GATEKEEPER" not in d_reason and "emit zero tool calls" in d_reason
                     else:
                         assert term_clause in d_reason
                 assert s_fn(dict(s_pl, toolName="read_agent", toolArgs={"agent_id": "cp-res"})).get("permissionDecision") != "deny"
@@ -2794,6 +2824,12 @@ def validate_stage_contract_fault_injections() -> None:
         r_exp_sha = pipeline_guards.compute_file_sha256(hv / "RESEARCH.md")
         r_exp_lnk = pipeline_guards.format_chat_file_link("RESEARCH.md", hv / "RESEARCH.md")
         for rp_fn, rp_sid in ((pipeline_guards.handle_facet_prompt, hsid), (pipeline_guards.handle_user_prompt_transformed, "anon-rp")):
+            if rp_fn is pipeline_guards.handle_user_prompt_transformed:
+                # Sibling non-owner chat tab with ordinary engineering text stays isolated ({}), while near-miss '/approve' typos still assist
+                assert rp_fn({"cwd": str(hv), "sessionId": rp_sid, "prompt": "Refactor helper tests.", "transformedPrompt": "Refactor helper tests."}) == {}
+                rp_fsm_tmp = pipeline_guards.load_pipeline_fsm(hv)
+                rp_fsm_tmp["owner_session_id"] = None
+                pipeline_guards.save_pipeline_fsm(hv, rp_fsm_tmp)
             rp_typo = rp_fn({"cwd": str(hv), "sessionId": rp_sid, "prompt": "approve/", "transformedPrompt": "approve/"}).get("modifiedTransformedPrompt", "")
             assert rp_typo.startswith("<checkpoint_reprompt>") and r_exp_lnk in rp_typo and str(r_exp_sha)[:12] in rp_typo
             assert "near-miss" in rp_typo.lower() and pipeline_guards.CHECKPOINT_CTA_TEXT in rp_typo
@@ -3749,14 +3785,15 @@ def validate_stage_contract_fault_injections() -> None:
         s50_fsm = json.loads(json.dumps(pipeline_guards.DEFAULT_FSM))
         s50_fsm["current_stage"] = "STAGE_3_IMPLEMENTATION"
         s50_fsm["repair_attempts"] = 1
+        s50_fsm["pending_rewind"] = {"target_stage": "STAGE_3_IMPLEMENTATION", "specialist": "Engineer", "attempt": 1}
         pipeline_guards.save_pipeline_fsm(s50_ws, s50_fsm)
 
         eng_map_txt = pipeline_guards.build_role_workspace_map(s50_ws, "Engineer", fsm=s50_fsm)
         assert "mandelbrot.py" in eng_map_txt and "verify_mandelbrot.py" not in eng_map_txt
         aud_map_locked = pipeline_guards.build_role_workspace_map(s50_ws, "Auditor", fsm={**s50_fsm, "current_stage": "STAGE_4_VERIFICATION", "stage4_pytest_failed": False})
         assert "verify_mandelbrot.py" in aud_map_locked and "- mandelbrot.py" not in aud_map_locked
-        eng_hyd_blks = "\n".join(pipeline_guards.compile_epistemic_working_set(s50_ws, "Engineer"))
-        assert '<hydrated_artifact name="AUDIT_FEEDBACK.json">' in eng_hyd_blks and '"minimal_counterexample"' in eng_hyd_blks
+        eng_sub_ctx_s50 = pipeline_guards.handle_subagent_start({"cwd": str(s50_ws), "sessionId": "s50-sid", "agentId": "s50-eng", "agentName": "Engineer"}).get("additionalContext", "")
+        assert "<audit_rewind_feedback>" in eng_sub_ctx_s50 and eng_sub_ctx_s50.count('"minimal_counterexample"') == 1
 
         # stage3d_ruff_comment_strip (Ruff **2 -> ** 2 + omitted comment) and body-interior <on_disk_symbol_excerpt>
         s3d_res = pipeline_guards.resolve_edit_pair_with_stage(
@@ -3880,23 +3917,23 @@ def validate_stage_contract_fault_injections() -> None:
         comp_errs = pipeline_guards.validate_mapping_structure(s51_map_bad_comp, s51_ws)
         assert any("Cross-Entrypoint Type Composition Mismatch" in e for e in comp_errs), f"Expected mypy composition error, got {comp_errs}"
 
-        # (3) Pillar 4: @Engineer 3/3 smoke-probe cap + MANIFEST_DEFECT rewind unsealing C1 & C2
+        # (3) Pillar 4: @Engineer 10/10 smoke-probe cap + MANIFEST_DEFECT rewind unsealing C1 & C2
         s51_fsm = json.loads(json.dumps(pipeline_guards.DEFAULT_FSM))
         s51_fsm["current_stage"] = "STAGE_3_IMPLEMENTATION"
         s51_fsm["checkpoints"]["checkpoint_1"]["approved"] = True
         s51_fsm["checkpoints"]["checkpoint_2"]["approved"] = True
         pipeline_guards.save_pipeline_fsm(s51_ws, s51_fsm)
-        for p_idx in range(3):
+        for p_idx in range(10):
             r_pr = pipeline_guards.handle_pre_tool({
                 "cwd": str(s51_ws), "sessionId": "s51-eng-sid", "agentId": "s51-eng-aid", "agentType": "Engineer",
                 "toolName": "bash", "toolArgs": {"command": f"./.venv/bin/python -c 'print({p_idx})'"},
             })
             assert r_pr.get("permissionDecision") != "deny"
-        r_pr4 = pipeline_guards.handle_pre_tool({
+        r_pr7 = pipeline_guards.handle_pre_tool({
             "cwd": str(s51_ws), "sessionId": "s51-eng-sid", "agentId": "s51-eng-aid", "agentType": "Engineer",
-            "toolName": "bash", "toolArgs": {"command": "./.venv/bin/python -c 'print(4)'"},
+            "toolName": "bash", "toolArgs": {"command": "./.venv/bin/python -c 'print(10)'"},
         })
-        assert r_pr4.get("permissionDecision") == "deny" and "ENGINEER SMOKE-PROBE LIMIT (3/3)" in r_pr4.get("permissionDecisionReason", "")
+        assert r_pr7.get("permissionDecision") == "deny" and "ENGINEER SMOKE-PROBE LIMIT (10/10)" in r_pr7.get("permissionDecisionReason", "")
         mf_stop = pipeline_guards.handle_subagent_stop({
             "cwd": str(s51_ws), "sessionId": "s51-eng-sid", "agentId": "s51-eng-aid", "agentName": "Engineer",
             "response": "## Subagent Handshake Receipt\n- **Agent:** @Engineer\n- **Status:** FAILED\n- **Alternative / Limitation Analysis:** MANIFEST_DEFECT: SPEC-2 sign error violates round-trip identity.\n",
@@ -3905,6 +3942,327 @@ def validate_stage_contract_fault_injections() -> None:
         s51_fsm_after = pipeline_guards.load_pipeline_fsm(s51_ws)
         assert s51_fsm_after["current_stage"] == "STAGE_1_SPECIFICATION"
         assert not s51_fsm_after["checkpoints"]["checkpoint_1"]["approved"] and not s51_fsm_after["checkpoints"]["checkpoint_2"]["approved"]
+
+        # (4) Issues #15-#18 & S56.5 invariants: two-plane UX sanitizer, adaptive facet-stop, non-shadowing target_module,
+        # IEEE-754 ULP/zero-target conditioning, progressive 1/3..3/3 Stage 4 handback, AST-4a/4f/7/8, & universal excerpts
+        s56_ws = base_tmp / "s56_ws"
+        s56_ws.mkdir(parents=True, exist_ok=True)
+        assert "<hypervisor_directive>" not in pipeline_guards.strip_internal_plane_markers(
+            "<hypervisor_directive>STOP</hypervisor_directive>\nClean summary.\n> **Stage 2 of 4 · Formal Specification**"
+        )
+        assert pipeline_guards.truncate_at_sentence_or_word("First complete sentence. Second sentence with long trailing text.", 30) == "First complete sentence."
+        s56_man = dict(FACTORY.manifest_payload("approximate_tolerance"), target_interface={"target_module": "numpy.linalg", "entrypoints": ["solve_it"]})
+        assert any("Invalid 'target_module'" in e for e in pipeline_guards.validate_manifest_structure(s56_man, s56_ws))
+        s56_man_std = dict(FACTORY.manifest_payload("approximate_tolerance"), target_interface={"target_module": "math", "entrypoints": ["solve_it"]})
+        assert any("Shadowing 'target_module'" in e for e in pipeline_guards.validate_manifest_structure(s56_man_std, s56_ws))
+        s56_man_ulp = dict(
+            FACTORY.manifest_payload("approximate_tolerance"),
+            verification_contract={"equivalence_mode": "approximate_tolerance", "precision": "float64", "rtol": 1e-15, "atol": 1e-15, "domain_bounds": {"re": [-2.5, 1.5]}},
+        )
+        assert any("Sub-100-ULP Float64 Contract Tolerance" in e for e in pipeline_guards.validate_manifest_structure(s56_man_ulp, s56_ws))
+        s56_man_disk = FACTORY.manifest_payload("approximate_tolerance")
+        s56_man_disk["verification_contract"]["domain_bounds"] = {"alpha": [0.0, 100.0]}
+        (s56_ws / "manifest.json").write_text(json.dumps(s56_man_disk, indent=2), encoding="utf-8")
+        s56_map_zt = FACTORY.mapping_payload("approximate_tolerance")
+        s56_map_zt["verification_obligations"][0]["formal_predicate"] = "lambda re, im, max_iter: math.isclose(re - re, 0.0, rel_tol=1e-12, abs_tol=1e-12)"
+        assert any("Zero-Target rtol Annihilation" in e for e in pipeline_guards.validate_mapping_structure(s56_map_zt, s56_ws))
+        (s56_ws / "mapping.json").write_text(json.dumps(FACTORY.mapping_payload("approximate_tolerance"), indent=2), encoding="utf-8")
+        s56_bad_ver = s56_ws / "verify_s56_bad.py"
+        s56_bad_ver.write_text(
+            '"""Bad suite."""\nfrom __future__ import annotations\nimport numpy as np\nfrom hypothesis import given, strategies as st\n'
+            'from hypothesis.extra.numpy import arrays\nfrom mandelbrot import escape_Steps\n'
+            '@given(alpha=st.floats(min_value=0.0, max_value=1e-5, allow_nan=False, allow_infinity=False))\n'
+            'def test_bad(alpha: float) -> None:\n'
+            '    _ = arrays(dtype=np.float64, shape=(2, 2), allow_nan=False)\n'
+            '    M = np.random.rand(2, 2) + np.random.rand(2, 2).T\n'
+            '    assert np.allclose(M, M, rtol=1e-2, atol=1e-14)\n',
+            encoding="utf-8",
+        )
+        s56_errs, _ = pipeline_guards.validate_verification_script_ast(s56_bad_ver, cwd=s56_ws)
+        for req_ast_tag in ("AST-4a Hypothesis arrays()", "AST-4f Uncontrolled Global RNG", "AST-4f Stateful RNG Aliasing", "AST-7 Tolerance Non-Erosion", "AST-8 Input-Domain Contraction"):
+            assert any(req_ast_tag in e for e in s56_errs), f"Missing {req_ast_tag} in {s56_errs}"
+        assert pipeline_guards.extract_on_disk_symbol_excerpt(s56_ws / "mapping.json", '"obligation_id": "OBL-1",\n"formal_predicate": "missing"') is not None
+
+        # (5) Section 57: 5-mode (input -> internal -> output) numeric_domain contract, precision check, S2/S3 gates, AST-5b & AST-9
+        s57_ws = base_tmp / "s57_ws"
+        s57_ws.mkdir(parents=True, exist_ok=True)
+        assert pipeline_guards.normalize_numeric_domain_mode("real_to_real") == "real"
+        assert pipeline_guards.normalize_numeric_domain_mode("real_complex_real") == "real_via_complex"
+        assert pipeline_guards.normalize_numeric_domain_mode("complex_to_complex") == "complex"
+        assert pipeline_guards.normalize_precision_mode("FP32") == "float32"
+        assert pipeline_guards.normalize_precision_mode("double") == "float64"
+        dt_fp32_rvc = pipeline_guards.resolve_numeric_dtype_pair("real_via_complex", "float32")
+        assert dt_fp32_rvc["real_array_type"] == "NDArray[np.float32]" and dt_fp32_rvc["complex_array_type"] == "NDArray[np.complex64]"
+        s57_bad_prec = copy.deepcopy(FACTORY.manifest_payload("approximate_tolerance"))
+        s57_bad_prec["verification_contract"]["precision"] = "1e-07"
+        assert any("Invalid verification_contract.precision" in e for e in pipeline_guards.validate_manifest_structure(s57_bad_prec, s57_ws))
+        # Sub-100-ULP float32 rtol=1e-7 fails, while specified float32 rtol=1e-5, atol=1e-6 (Flash-CQT) passes cleanly
+        s57_subulp_fp32 = copy.deepcopy(FACTORY.manifest_payload("approximate_tolerance"))
+        s57_subulp_fp32["verification_contract"]["precision"] = "float32"
+        s57_subulp_fp32["verification_contract"]["rtol"] = 1e-7
+        s57_subulp_fp32["verification_contract"]["atol"] = 1e-6
+        assert any("Sub-100-ULP Float32 Contract Tolerance" in e for e in pipeline_guards.validate_manifest_structure(s57_subulp_fp32, s57_ws))
+        s57_ok_fp32 = copy.deepcopy(s57_subulp_fp32)
+        s57_ok_fp32["verification_contract"]["rtol"] = 1e-5
+        assert pipeline_guards.validate_manifest_structure(s57_ok_fp32, s57_ws) == []
+        s57_bad_nd = copy.deepcopy(FACTORY.manifest_payload("approximate_tolerance"))
+        s57_bad_nd["verification_contract"]["numeric_domain"] = "quaternionic"
+        assert any("Invalid verification_contract.numeric_domain" in e for e in pipeline_guards.validate_manifest_structure(s57_bad_nd, s57_ws))
+
+        # Mode 1: 'real' (R -> R -> R) rejects complex in mapping, implementation, and verify_*.py (AST-9)
+        s57_real_man = copy.deepcopy(FACTORY.manifest_payload("approximate_tolerance"))
+        s57_real_man["verification_contract"]["numeric_domain"] = "real"
+        (s57_ws / "manifest.json").write_text(json.dumps(s57_real_man, indent=2), encoding="utf-8")
+        s57_cx_map = copy.deepcopy(FACTORY.mapping_payload("approximate_tolerance"))
+        s57_cx_map["public_interface"]["entrypoints"][0]["return_type"] = "NDArray[np.complex128]"
+        assert any("Numeric-Domain Return Violation" in e for e in pipeline_guards.validate_mapping_structure(s57_cx_map, s57_ws))
+        (s57_ws / "mapping.json").write_text(json.dumps(FACTORY.mapping_payload("approximate_tolerance"), indent=2), encoding="utf-8")
+        (s57_ws / "mandelbrot.py").write_text(
+            '"""Ref: Douady (1982)."""\nfrom __future__ import annotations\nimport cmath\nimport numpy as np\n'
+            'from numpy.typing import NDArray\n'
+            'def mandelbrot_potential(re_vals: NDArray[np.float64], im_vals: NDArray[np.float64], max_iter: int, escape_radius: float) -> tuple[float, NDArray[np.float64]]:\n'
+            '    _ = 1j\n    return (escape_radius, re_vals)\n',
+            encoding="utf-8",
+        )
+        assert any("Real-Domain Stage 3 Gate" in e for e in pipeline_guards.validate_target_module_entrypoints(s57_ws / "mandelbrot.py", s57_ws))
+        s57_ver_real_bad = s57_ws / "verify_s57_real_bad.py"
+        s57_ver_real_bad.write_text(
+            '"""Suite."""\nfrom __future__ import annotations\nimport numpy as np\nfrom hypothesis import given, strategies as st\n'
+            'from mandelbrot import mandelbrot_potential\n'
+            '@given(z=st.complex_numbers(max_magnitude=10.0, allow_nan=False, allow_infinity=False))\n'
+            'def test_cx(z: complex) -> None:\n    _ = mandelbrot_potential\n    assert abs(z) >= 0.0\n',
+            encoding="utf-8",
+        )
+        s57_v_errs, _ = pipeline_guards.validate_verification_script_ast(s57_ver_real_bad, cwd=s57_ws)
+        assert any("AST-9 Real-Domain Hypothesis Gate" in e for e in s57_v_errs), s57_v_errs
+
+        # Mode 2: 'real_via_complex' (R -> C -> R) keeps public signatures real & @given real while allowing internal 1j/FFT in Stage 3
+        s57_rvc_man = copy.deepcopy(s57_real_man)
+        s57_rvc_man["verification_contract"]["numeric_domain"] = "real_via_complex"
+        (s57_ws / "manifest.json").write_text(json.dumps(s57_rvc_man, indent=2), encoding="utf-8")
+        (s57_ws / "mandelbrot.py").write_text(
+            '"""Ref: Douady (1982)."""\nfrom __future__ import annotations\nimport numpy as np\nfrom numpy.typing import NDArray\n'
+            'def mandelbrot_potential(re_vals: NDArray[np.float64], im_vals: NDArray[np.float64], max_iter: int, escape_radius: float) -> tuple[float, NDArray[np.float64]]:\n'
+            '    spec = np.fft.rfft(re_vals) * (1.0 + 0.0j)\n    return (escape_radius, np.fft.irfft(spec, n=re_vals.shape[0]))\n',
+            encoding="utf-8",
+        )
+        assert pipeline_guards.validate_target_module_entrypoints(s57_ws / "mandelbrot.py", s57_ws) == []
+        s57_rvc_v_errs, _ = pipeline_guards.validate_verification_script_ast(s57_ver_real_bad, cwd=s57_ws)
+        assert any("AST-9 Real-Input Hypothesis Gate" in e for e in s57_rvc_v_errs), s57_rvc_v_errs
+        # Factorized multi-entrypoint 'real_via_complex' (analyze: R -> C + synthesize: C -> R) passes Stage 2 & Stage 3
+        s57_rvc_pair = copy.deepcopy(FACTORY.mapping_payload("approximate_tolerance"))
+        s57_rvc_pair["public_interface"]["entrypoints"][0]["return_type"] = "NDArray[np.complex128]"
+        s57_rvc_pair["public_interface"]["entrypoints"].append(
+            {"name": "synthesize", "parameters": [{"name": "c", "type": "NDArray[np.complex128]"}], "return_type": "NDArray[np.float64]", "description": "Inverse"}
+        )
+        assert pipeline_guards.validate_mapping_structure(s57_rvc_pair, s57_ws) == []
+        (s57_ws / "mapping.json").write_text(json.dumps(s57_rvc_pair, indent=2), encoding="utf-8")
+        (s57_ws / "mandelbrot.py").write_text(
+            '"""Ref: Douady (1982)."""\nfrom __future__ import annotations\nimport numpy as np\nfrom numpy.typing import NDArray\n'
+            'def mandelbrot_potential(re_vals: NDArray[np.float64], im_vals: NDArray[np.float64], max_iter: int, escape_radius: float) -> NDArray[np.complex128]:\n'
+            '    _ = (im_vals, max_iter, escape_radius)\n    return np.fft.fft(re_vals)\n'
+            'def synthesize(c: NDArray[np.complex128]) -> NDArray[np.float64]:\n    return np.fft.ifft(c).real.astype(np.float64)\n',
+            encoding="utf-8",
+        )
+        assert pipeline_guards.validate_target_module_entrypoints(s57_ws / "mandelbrot.py", s57_ws) == []
+        (s57_ws / "mapping.json").write_text(json.dumps(FACTORY.mapping_payload("approximate_tolerance"), indent=2), encoding="utf-8")
+
+        # Mode 4/5: 'complex_to_real' / 'complex' allows bounded st.complex_numbers and enforces AST-5b on unbounded st.complex_numbers()
+        s57_ctr_man = copy.deepcopy(s57_real_man)
+        s57_ctr_man["verification_contract"]["numeric_domain"] = "complex_to_real"
+        (s57_ws / "manifest.json").write_text(json.dumps(s57_ctr_man, indent=2), encoding="utf-8")
+        s57_unb_cx = s57_ws / "verify_s57_unb_cx.py"
+        s57_unb_cx.write_text(
+            '"""Suite."""\nfrom __future__ import annotations\nfrom hypothesis import given, strategies as st\n'
+            'from mandelbrot import mandelbrot_potential\n'
+            '@given(z=st.complex_numbers())\n'
+            'def test_unb(z: complex) -> None:\n    _ = mandelbrot_potential\n    assert abs(z) >= 0.0\n',
+            encoding="utf-8",
+        )
+        s57_5b_errs, _ = pipeline_guards.validate_verification_script_ast(s57_unb_cx, cwd=s57_ws)
+        assert any("AST-5b Unbounded Hypothesis complex_numbers()" in e for e in s57_5b_errs), s57_5b_errs
+
+        # Advisory precision='float32' + Section 58 cross-domain non-regression checks:
+        # (a) float32/complex64 signatures pass S2/S3 while float64 reference oracles in verify_*.py are NOT blocked;
+        # (b) preToolUse task prompt stays compact (<400 chars, zero XML bloat) while subagentStart delivers feedback/contracts;
+        # (c) COMPACTION_YIELD carries empirical python -c probe output into <prior_attempt_diagnosis>;
+        # (d) SWIFT_PDF_INSPECTOR contains zero raw \overline emission that could corrupt \sqrt{...} or superscript fractions.
+        s57_fp32_man = copy.deepcopy(s57_rvc_man)
+        s57_fp32_man["verification_contract"]["precision"] = "float32"
+        s57_fp32_man["verification_contract"]["rtol"] = 1e-5
+        s57_fp32_man["verification_contract"]["atol"] = 1e-6
+        (s57_ws / "manifest.json").write_text(json.dumps(s57_fp32_man, indent=2), encoding="utf-8")
+        assert pipeline_guards.validate_mapping_structure(s57_rvc_pair, s57_ws) == []
+        s57_fp32_pair = copy.deepcopy(s57_rvc_pair)
+        s57_fp32_pair["public_interface"]["entrypoints"][0]["parameters"][0]["type"] = "NDArray[np.float32]"
+        s57_fp32_pair["public_interface"]["entrypoints"][0]["parameters"][1]["type"] = "NDArray[np.float32]"
+        s57_fp32_pair["public_interface"]["entrypoints"][0]["return_type"] = "NDArray[np.complex64]"
+        s57_fp32_pair["public_interface"]["entrypoints"][1]["parameters"][0]["type"] = "NDArray[np.complex64]"
+        s57_fp32_pair["public_interface"]["entrypoints"][1]["return_type"] = "NDArray[np.float32]"
+        for _ob_p32 in s57_fp32_pair["verification_obligations"]:
+            _ob_p32["formal_predicate"] = str(_ob_p32["formal_predicate"]).replace("1e-12", "1e-5")
+        assert pipeline_guards.validate_mapping_structure(s57_fp32_pair, s57_ws) == []
+        (s57_ws / "mapping.json").write_text(json.dumps(s57_fp32_pair, indent=2), encoding="utf-8")
+        (s57_ws / "mandelbrot.py").write_text(
+            '"""Ref: Franchino et al. (2026)."""\nfrom __future__ import annotations\nimport numpy as np\nfrom numpy.typing import NDArray\n'
+            'def mandelbrot_potential(re_vals: NDArray[np.float32], im_vals: NDArray[np.float32], max_iter: int, escape_radius: float) -> NDArray[np.complex64]:\n'
+            '    # Implements SPEC-1, SPEC-2, SPEC-3, SPEC-4\n'
+            '    _ = (im_vals, max_iter, escape_radius)\n    return np.fft.fft(re_vals).astype(np.complex64)\n'
+            'def synthesize(c: NDArray[np.complex64]) -> NDArray[np.float32]:\n    return np.fft.ifft(c).real.astype(np.float32)\n',
+            encoding="utf-8",
+        )
+        assert pipeline_guards.validate_target_module_entrypoints(s57_ws / "mandelbrot.py", s57_ws) == []
+        s57_fp32_ref64_v = s57_ws / "verify_s57_fp32_ref64.py"
+        s57_fp32_ref64_v.write_text(
+            '"""Suite."""\nfrom __future__ import annotations\nimport numpy as np\nfrom numpy.typing import NDArray\n'
+            'from hypothesis import given, strategies as st\nfrom hypothesis.extra.numpy import arrays\n'
+            'from mandelbrot import mandelbrot_potential, synthesize\n'
+            '@given(x=arrays(dtype=np.float64, shape=(8,), elements=st.floats(min_value=-10.0, max_value=10.0, allow_nan=False, allow_infinity=False)))\n'
+            'def test_ref64_oracle(x: NDArray[np.float64]) -> None:\n'
+            '    y = synthesize(mandelbrot_potential(x.astype(np.float32), x.astype(np.float32), 1, 2.0))\n'
+            '    assert np.allclose(y, x, rtol=1e-5, atol=1e-6 + 1e-5 * float(np.linalg.norm(x)))\n',
+            encoding="utf-8",
+        )
+        s57_ref64_errs, _ = pipeline_guards.validate_verification_script_ast(s57_fp32_ref64_v, cwd=s57_ws)
+        assert s57_ref64_errs == [], s57_ref64_errs
+
+        # Verify pure subagentStart hydration keeps Orchestrator preToolUse task prompt compact (<400 chars, zero XML tags)
+        s58_fsm = copy.deepcopy(pipeline_guards.DEFAULT_FSM)
+        s58_fsm["current_stage"] = "STAGE_3_IMPLEMENTATION"
+        s58_fsm["original_user_request"] = "Implement Flash-CQT round-trip transform."
+        s58_fsm["repair_attempts"] = 1
+        s58_fsm["pending_rewind"] = {"target_stage": "STAGE_3_IMPLEMENTATION", "specialist": "Engineer", "attempt": 1}
+        pipeline_guards.save_pipeline_fsm(s57_ws, s58_fsm)
+        (s57_ws / "AUDIT_FEEDBACK.json").write_text(
+            json.dumps({"overall_status": "FAIL", "failures": [{"obligation_id": "OBL-1", "spec_id": "SPEC-1", "failure_classification": "IMPLEMENTATION_DEFECT", "diagnosis": "DC bin factor of 2"}]}),
+            encoding="utf-8",
+        )
+        s58_pre_task = pipeline_guards.handle_pre_tool({
+            "cwd": str(s57_ws), "sessionId": "s58-orch", "agentId": "s58-orch", "agentType": "Orchestrator",
+            "toolName": "task", "toolArgs": {"agent_type": "Engineer", "name": "Engineer", "mode": "sync", "prompt": "Repair module"},
+        })
+        s58_mod_p = str((s58_pre_task.get("modifiedArgs") or {}).get("prompt") or "")
+        assert len(s58_mod_p) < 400 and "<audit_rewind_feedback>" not in s58_mod_p and "<original_user_request>" not in s58_mod_p
+        # Also test empirical python -c probe carryover across COMPACTION_YIELD into subagentStart
+        pipeline_guards.handle_validate_edit({
+            "cwd": str(s57_ws), "sessionId": "s58-eng", "toolName": "bash",
+            "toolArgs": {"command": "./.venv/bin/python -c 'print(1)'"},
+            "toolResult": {"stdout": "DC_OFFSET_RESIDUAL=0.047729"},
+        })
+        (s57_ws / ".pipeline_scratch").mkdir(parents=True, exist_ok=True)
+        (s57_ws / ".pipeline_scratch" / "prior_truncation_note.txt").write_text("Deriving packed DFT boundary bins...", encoding="utf-8")
+        s58_sub_ctx = pipeline_guards.handle_subagent_start({
+            "cwd": str(s57_ws), "sessionId": "s58-orch", "agentId": "s58-eng-2", "agentName": "Engineer",
+        }).get("additionalContext", "")
+        assert "<audit_rewind_feedback>" in s58_sub_ctx and "<original_user_request>" in s58_sub_ctx and "DC_OFFSET_RESIDUAL=0.047729" in s58_sub_ctx
+        # Section 59 (J1-J10) lifecycle & ecosystem management regression assertions:
+        # J8: single deduplicated AUDIT_FEEDBACK.json (no duplicate <hydrated_artifact name="AUDIT_FEEDBACK.json">) & non-char-split suggested_packages
+        assert '<hydrated_artifact name="AUDIT_FEEDBACK.json">' not in s58_sub_ctx
+        s59_mp_strpkg = copy.deepcopy(s57_fp32_pair)
+        s59_mp_strpkg["suggested_packages"] = "numpy, cmath"
+        (s57_ws / "mapping.json").write_text(json.dumps(s59_mp_strpkg, indent=2), encoding="utf-8")
+        s59_eng_ctx2 = pipeline_guards.handle_subagent_start({
+            "cwd": str(s57_ws), "sessionId": "s58-orch", "agentId": "s59-eng-pkg", "agentName": "Engineer",
+        }).get("additionalContext", "")
+        assert "Suggested Packages:** numpy, cmath" in s59_eng_ctx2 and "n, u, m, p, y" not in s59_eng_ctx2
+
+        # J1: synthetic SDK stop-continuation (raw="", transformedPrompt=reason) leaves consecutive_stop_blocks intact
+        s59_f_st = pipeline_guards.load_session_state("s59-facet-sid")
+        s59_f_st["consecutive_stop_blocks"] = 2
+        pipeline_guards.save_session_state("s59-facet-sid", s59_f_st)
+        assert pipeline_guards.handle_facet_prompt({
+            "cwd": str(s57_ws), "sessionId": "s59-facet-sid",
+            "prompt": "", "transformedPrompt": "Human /approve has not been granted yet for this checkpoint.",
+        }) == {}
+        assert pipeline_guards.load_session_state("s59-facet-sid").get("consecutive_stop_blocks") == 2
+
+        # J2 & J5: Orchestrator S1 checklist shows STAGE_1_CRITIC; STAGE_1_CRITIC has 1 consolidated mandate & LOCAL_CRITIC.json probe cap
+        s59_s1_fsm = copy.deepcopy(pipeline_guards.DEFAULT_FSM)
+        s59_s1_fsm["current_stage"] = "STAGE_1_SPECIFICATION"
+        pipeline_guards.save_pipeline_fsm(s57_ws, s59_s1_fsm)
+        s59_orch_chk = pipeline_guards.build_deterministic_stage_checklist(s57_ws, "Orchestrator", s59_s1_fsm)
+        assert "STAGE_1_CRITIC" in s59_orch_chk
+        s59_s1_fsm["current_stage"] = "STAGE_1_CRITIC"
+        pipeline_guards.save_pipeline_fsm(s57_ws, s59_s1_fsm)
+        s59_crit_ctx = pipeline_guards.handle_subagent_start({
+            "cwd": str(s57_ws), "sessionId": "s59-orch", "agentId": "s59-crit-aid", "agentName": "Auditor",
+        }).get("additionalContext", "")
+        assert s59_crit_ctx.count("<local_critic_mandate>") == 1 and "<stage1_executable_critic_directive>" not in s59_crit_ctx
+        for _cp_i in range(6):
+            assert pipeline_guards.handle_pre_tool({
+                "cwd": str(s57_ws), "sessionId": "s59-orch", "agentId": "s59-crit-aid", "agentType": "Auditor",
+                "toolName": "bash", "toolArgs": {"command": f"./.venv/bin/python -c 'print({_cp_i})'"},
+            }).get("permissionDecision") != "deny"
+        s59_crit_cap = pipeline_guards.handle_pre_tool({
+            "cwd": str(s57_ws), "sessionId": "s59-orch", "agentId": "s59-crit-aid", "agentType": "Auditor",
+            "toolName": "bash", "toolArgs": {"command": "./.venv/bin/python -c 'print(7)'"},
+        })
+        assert "LOCAL CRITIC PROBE LIMIT" in s59_crit_cap.get("permissionDecisionReason", "") and "AUDIT_FEEDBACK.json" not in s59_crit_cap.get("permissionDecisionReason", "")
+
+        # J6: grouped symbol split ('a, b' -> 'a', 'b'), anchor guard 'if c == 1+1j else True' accession, & error-centered excerpt
+        s59_grp_ws = base_tmp / "s59_grp_ws"
+        s59_grp_ws.mkdir(parents=True, exist_ok=True)
+        s59_grp_man = copy.deepcopy(s57_real_man)
+        s59_grp_man["variables"] = [{"symbol": "a, b", "domain": "real", "dimensions": [1], "role": "input", "unit": None, "description": "Bounds"}]
+        s59_cx_var_contradict = copy.deepcopy(s59_grp_man)
+        s59_cx_var_contradict["variables"].append({"symbol": "Z", "domain": "complex", "dimensions": "[L]", "role": "internal", "unit": None, "description": "Spectrum"})
+        assert any("Numeric Domain Contradiction" in e and "'real_via_complex'" in e for e in pipeline_guards.validate_manifest_structure(s59_cx_var_contradict, s59_grp_ws))
+        (s59_grp_ws / "manifest.json").write_text(json.dumps(s59_grp_man, indent=2), encoding="utf-8")
+        s59_grp_map = copy.deepcopy(FACTORY.mapping_payload("approximate_tolerance"))
+        s59_grp_map["public_interface"]["entrypoints"] = [{"name": "check_m", "parameters": [{"name": "a", "type": "float"}, {"name": "b", "type": "float"}], "return_type": "tuple[bool, int]"}]
+        s59_grp_map["type_mappings"] = [
+            {"symbol": "a", "computational_type": "float", "domain_check": "isinstance(a, float)"},
+            {"symbol": "b", "computational_type": "float", "domain_check": "isinstance(b, float)"},
+        ]
+        for _ob_g in s59_grp_map["verification_obligations"]:
+            _ob_g.pop("inputs", None)
+        s59_grp_map["verification_obligations"][0]["formal_predicate"] = "lambda a, b, res: (res == (False, 2)) if a == 1.0 else True"
+        assert pipeline_guards.validate_mapping_structure(s59_grp_map, s59_grp_ws) == []
+        s59_grp_map_bad = copy.deepcopy(s59_grp_map)
+        s59_grp_map_bad["verification_obligations"][0]["formal_predicate"] = "lambda a, b, res: (res[0] == 1.5) if a == 1.0 else True"
+        assert any("Exact floating-point equality" in e for e in pipeline_guards.validate_mapping_structure(s59_grp_map_bad, s59_grp_ws))
+        s59_long_json = s57_ws / "long_map.json"
+        s59_long_json.write_text("\n".join([f'"line_{i}": {i},' for i in range(1, 65)] + ['"obligation_id": "OBL-DEEP",']), encoding="utf-8")
+        assert "OBL-DEEP" in pipeline_guards._format_numbered_remediation_excerpt(s59_long_json, max_lines=24, error_hints=["Error in 'OBL-DEEP' formal_predicate"])
+
+        # J8, J9 & J10: heredoc + ellipsis permissionRequest allow, silent early postToolUse probe, Engineer receipt stop guard, & IDLE anchor suppression
+        (s57_ws / "mapping.json").write_text(json.dumps(s57_fp32_pair, indent=2), encoding="utf-8")
+        s58_fsm["current_stage"] = "STAGE_3_IMPLEMENTATION"
+        s58_fsm["checkpoints"]["checkpoint_1"] = {"approved": True, "artifact_sha256": pipeline_guards.compute_file_sha256(s57_ws / "manifest.json")}
+        s58_fsm["checkpoints"]["checkpoint_2"] = {"approved": True, "artifact_sha256": pipeline_guards.compute_file_sha256(s57_ws / "mapping.json")}
+        pipeline_guards.save_pipeline_fsm(s57_ws, s58_fsm)
+        s59_hd_cmd = "./.venv/bin/python - <<'EOF'\nx = 3  # check ... ellipsis\nif x > 0:\n    print(x)\nEOF"
+        assert pipeline_guards.handle_permission_request({
+            "cwd": str(s57_ws), "sessionId": "s59-orch", "agentId": "s59-hd-eng", "agentType": "Engineer",
+            "toolName": "bash", "toolInput": {"command": s59_hd_cmd},
+        }) == {"behavior": "allow"}
+        assert pipeline_guards.handle_validate_edit({
+            "cwd": str(s57_ws), "sessionId": "s59-orch", "agentId": "s59-hd-eng",
+            "toolName": "bash", "toolArgs": {"command": s59_hd_cmd}, "toolResult": {"stdout": "3"},
+        }) == {}
+        pipeline_guards.handle_subagent_start({"cwd": str(s57_ws), "sessionId": "s59-orch", "agentId": "s59-mid-eng", "agentName": "Engineer"})
+        s59_mid_blk = pipeline_guards.handle_subagent_stop({
+            "cwd": str(s57_ws), "sessionId": "s59-orch", "agentId": "s59-mid-eng", "agentName": "Engineer",
+            "response": "I tested m < n and noticed an issue; let me think further...",
+        })
+        assert s59_mid_blk.get("decision") == "block" and "Turn ended before modifying existing" in s59_mid_blk.get("reason", "") and "MAPPING_DEFECT" in s59_mid_blk.get("reason", "")
+        s58_fsm["current_stage"] = "STAGE_4_VERIFICATION"
+        s58_fsm["repair_attempts"] = 1
+        pipeline_guards.save_pipeline_fsm(s57_ws, s58_fsm)
+        s59_aud_s4 = pipeline_guards.handle_subagent_start({
+            "cwd": str(s57_ws), "sessionId": "s59-orch", "agentId": "s59-aud-s4", "agentName": "Auditor",
+        }).get("additionalContext", "")
+        assert "<solvability_triage_guard>" in s59_aud_s4 and s59_aud_s4.count("<hydrated_public_surface module=") == 1
+        s58_fsm["current_stage"] = "IDLE"
+        pipeline_guards.save_pipeline_fsm(s57_ws, s58_fsm)
+        pipeline_guards.handle_pre_compact({"cwd": str(s57_ws), "sessionId": "s59-idle-sid"})
+        assert pipeline_guards.handle_validate_edit({
+            "cwd": str(s57_ws), "sessionId": "s59-idle-sid",
+            "toolName": "view", "toolArgs": {"path": str(s57_ws / "manifest.json")},
+        }) == {}
+
+        pvs_src_txt = (WORKSPACE_ROOT / ".github/skills/technical-perception/scripts/prepare_visual_sources.py").read_text(encoding="utf-8")
+        assert "\\\\overline" not in pvs_src_txt
 
         print("  [PASS] @Facet hypervisor genesis, read-only confinement, seal forgery/ledger parity, upstream_seals, & human-gate halts verified")
     finally:
@@ -4237,7 +4595,7 @@ def execute_pipeline_trajectory(spec: TrajectorySpec, mock_ollama_url: str | Non
             s1c_ctx = pipeline_guards.handle_subagent_start({
                 "cwd": str(ws), "sessionId": sid, "agentId": s1c_aid, "agentName": "Auditor",
             }).get("additionalContext", "")
-            assert "<stage1_executable_critic_directive>" in s1c_ctx
+            assert "<local_critic_mandate>" in s1c_ctx and "SYMBOL & DOMAIN CLOSURE" in s1c_ctx
             _persist_artifact("Auditor", ws / "LOCAL_CRITIC.json", json.dumps({"status": "PASS", "issues": []}, indent=2))
             r1_stop = pipeline_guards.handle_subagent_stop({
                 "cwd": str(ws), "sessionId": sid, "agentId": s1c_aid, "agentName": "Auditor",
@@ -4464,7 +4822,7 @@ def execute_pipeline_trajectory(spec: TrajectorySpec, mock_ollama_url: str | Non
         assert "[LOOP-BACK HALT ACTIVE]" in pipeline_guards.handle_hypervisor_guard(orch_call).get("permissionDecisionReason", "")
         stop_p = {"cwd": str(ws), "sessionId": fsid, "agentType": "Facet", "response": "Archival verified."}
         blk_next = pipeline_guards.handle_facet_stop(stop_p)
-        assert blk_next.get("decision") == "block" and "NEXT-CYCLE PROMPT REQUIRED" in blk_next.get("reason", "")
+        assert blk_next.get("decision") == "block" and "### Where to Take This Next" in blk_next.get("reason", "") and "<hypervisor_directive>" not in blk_next.get("reason", "")
         # Optional read-only view on state/provenance remains permitted
         for v_path in (halt_fsm_path, prov_abs_path):
             assert pipeline_guards.handle_hypervisor_guard({"cwd": str(ws), "sessionId": fsid, "toolName": "view", "toolArgs": {"path": v_path}}) == {}
@@ -5378,7 +5736,7 @@ def _validate_wire_envelopes_plane_separation_and_rewinds(tmp_root: Path) -> Non
         )
         sec_reason = str(second_try.get("permissionDecisionReason") or "")
         assert second_try.get("permissionDecision") == "deny"
-        assert "<hypervisor_directive>" in sec_reason and "<checkpoint_briefing>" not in sec_reason and "mapping.json" in sec_reason and "[GATEKEEPER" not in sec_reason and "CONDITIONAL_PASS" not in sec_reason
+        assert "<hypervisor_directive>" not in sec_reason and "<checkpoint_briefing>" not in sec_reason and "[GATEKEEPER" not in sec_reason and "CONDITIONAL_PASS" not in sec_reason and "emit zero tool calls" in sec_reason
         second_try_after_stream = pipeline_guards.handle_hypervisor_guard(
             {
                 "cwd": str(ws),
@@ -5388,7 +5746,8 @@ def _validate_wire_envelopes_plane_separation_and_rewinds(tmp_root: Path) -> Non
                 "toolArgs": {"agent_type": "Orchestrator", "mode": "sync", "prompt": "Advance to Stage 3"},
             }
         )
-        assert "<checkpoint_briefing>" not in str(second_try_after_stream.get("permissionDecisionReason") or "")
+        sec_reason_2 = str(second_try_after_stream.get("permissionDecisionReason") or "")
+        assert "<hypervisor_directive>" not in sec_reason_2 and "<checkpoint_briefing>" not in sec_reason_2 and "mapping.json" in sec_reason_2
         assert "G(c^2 + c) - 2 * G(c) = 0." in orch2_out
         return orch2_out
 
@@ -6106,6 +6465,9 @@ def _validate_sdk_1to1_live_pipeline_e2e(
     ]
     if bool(preset["no_examples"]):
         sdk_args.append("--no-examples")
+    exp_json_env = os.environ.get("FACET_EXPERIMENTS_JSON", "").strip()
+    if exp_json_env:
+        sdk_args.extend(["--experiments-json", exp_json_env])
 
     proc = subprocess.run(node_cmd + sdk_args, cwd=str(WORKSPACE_ROOT), env=node_env, text=True)
     raw_ev_file = audit_out / "raw" / "events.jsonl"

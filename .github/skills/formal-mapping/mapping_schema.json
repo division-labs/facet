@@ -13,6 +13,12 @@
   "properties": {
     "concept_name": { "type": "string" },
     "manifest_ref": { "type": "string", "description": "Reference or path to the Specification Manifest (manifest.json)" },
+    "numeric_domain": {
+      "type": "string",
+      "enum": ["real", "real_via_complex", "real_to_complex", "complex_to_real", "complex"],
+      "default": "real",
+      "description": "Echoed scalar field across (input -> internal -> output) matching manifest.json verification_contract.numeric_domain (default 'real')."
+    },
     "public_interface": {
       "type": "object",
       "description": "Language-neutral public API contract enabling clean-room auditing before code inspection",
@@ -134,7 +140,7 @@
         "properties": {
           "symbol": { "type": "string", "description": "Theoretical symbol, parameter, or state variable identifier" },
           "math_symbol": { "type": "string", "description": "Mathematical symbol alias" },
-          "computational_type": { "type": "string", "description": "e.g., 'float', 'NDArray[np.float64]', 'int', 'Tensor'" },
+          "computational_type": { "type": "string", "description": "Match manifest.json (numeric_domain, precision): default 64-bit real ('float', 'NDArray[np.float64]', 'int', 'bool'), or specified precision ('NDArray[np.float32]', 'NDArray[np.complex64]', 'NDArray[np.complex128]') when manifest.json specifies it." },
           "domain_check": { "type": "string", "description": "Python check, e.g., 'x > 0', 'A.ndim == 2'" },
           "precision": { "type": "string", "description": "e.g., 'IEEE 754 64-bit'" },
           "unit": { "type": "string", "description": "Optional SI or dimensional unit tag matching manifest.json variables[*].unit" }

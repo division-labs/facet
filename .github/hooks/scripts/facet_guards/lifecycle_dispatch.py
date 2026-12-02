@@ -32,6 +32,8 @@ from .constants_and_context import (
     APPROVED_SOURCES_FILENAME,
     BENIGN_TOOLS,
     CHECKPOINT_CTA_TEXT,
+    CHECKPOINT_STAGE_SPECS,
+    STAGE_OUTPUT_CARD_TITLES,
     HOOKS_REPO_ROOT,
     HOOKS_SCRIPTS_DIR,
     CONFIG_FILE_NAME,
@@ -160,10 +162,12 @@ from .ux_cards_and_archival import (
     render_checkpoint_reprompt_block,
     render_stage5_topic_result_briefing,
     render_status_pulse_block,
+    strip_internal_plane_markers,
     snapshot_and_clean_interrupted_run,
 )
 from .context_and_hydration import (
     augment_specialist_task_prompt,
+    build_compact_specialist_task_header,
     format_corrected_orchestrator_call,
     has_canonical_orchestrator_brief,
     render_orchestrator_handoff_brief,
@@ -262,7 +266,13 @@ def _consume_compaction_anchor(session_id: str, agent_id: str, cwd: Path) -> str
         if st.get("compaction_pending_anchor"):
             triggered = True
             update_session_state(key, lambda d: d.pop("compaction_pending_anchor", None))
-    return (_render_compaction_state_anchor(cwd) + "\n") if triggered else ""
+    if not triggered:
+        return ""
+    fsm_anc = load_pipeline_fsm(cwd) if (cwd / FSM_FILE_NAME).is_file() else {}
+    stg_anc = str(fsm_anc.get("current_stage") or "IDLE")
+    if stg_anc in ("", "IDLE", "PRE_RUN_HALT", "STAGE_5_ARCHIVAL_COMPLETE"):
+        return ""
+    return _render_compaction_state_anchor(cwd) + "\n"
 
 
 def handle_pre_compact(payload):
@@ -396,6 +406,45 @@ def handle_error_occurred(payload):
     return {}
 
 
+_INLINE_PY_UNSAFE_SNIPPETS = (
+    "subprocess",
+    "os.system",
+    "shutil.rmtree",
+    ".unlink(",
+    "urllib",
+    "socket",
+    "http.client",
+    "write_text",
+    "write_bytes",
+)
+
+
+def _is_safe_readonly_inline_python(cmd: str) -> bool:
+    r"""Return True if ``cmd`` is a single read-only ``.venv/bin/python`` ``-c`` or heredoc probe."""
+    s = cmd.strip()
+    m_hd = re.match(
+        r"^(?:\./)?\.venv/bin/python3?(?:\s+-)?\s+<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1[ \t]*\r?\n([\s\S]*?)\r?\n\2[ \t]*$",
+        s,
+    )
+    if m_hd:
+        quote_ch, _delim, body = m_hd.group(1), m_hd.group(2), m_hd.group(3)
+        if not quote_ch and ("`" in body or "$(" in body):
+            return False
+        return not any(u in body for u in _INLINE_PY_UNSAFE_SNIPPETS) and not bool(
+            re.search(r"open\s*\([^)]*['\"][wa+]", body)
+        )
+    if not re.match(r"^(?:\./)?\.venv/bin/python3?\s+-c\s+.+$", s, re.DOTALL):
+        return False
+    if "`" in s or "$(" in s:
+        return False
+    unq = re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", '""', s, flags=re.DOTALL)
+    if any(tok in unq for tok in (";", "||", "|", ">", "<", "\n", "\r", "..")):
+        return False
+    return not any(u in s for u in _INLINE_PY_UNSAFE_SNIPPETS) and not bool(
+        re.search(r"open\s*\([^)]*['\"][wa+]", s)
+    )
+
+
 def handle_permission_request(payload, user_local_file=None):
     """Evaluate ``permissionRequest`` for read-only tools, ``web_fetch``, and ``.venv`` shell calls.
 
@@ -488,18 +537,29 @@ def handle_permission_request(payload, user_local_file=None):
         active_agent, eff_perm_sid = _resolve_active_worker_for_permission_request(payload)
         if active_agent not in ("Scribe", "Engineer", "Auditor"):
             return {}
-        # Always forbid command substitution / parent-directory traversal anywhere (including inside double quotes).
-        if any(tok in cmd for tok in ("`", "$(", "..")):
-            return {}
-        # Mask quoted string bodies (including backslash-continued multiline python -c strings) so Python semicolons/newlines
-        # inside quotes are allowed while unquoted shell chaining/redirection (`;`, `||`, `|`, `>`, `<`) is rejected.
-        unquoted_cmd = re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", '""', cmd, flags=re.DOTALL)
-        if any(tok in unquoted_cmd for tok in (";", "||", "|", ">", "<", "\n", "\r")):
-            return {}
+        # Allow standalone read-only inline Python probes (-c or heredoc <<EOF) and code_patch.py --stdin heredocs cleanly with agentId preserved.
+        is_inline_py_perm = _is_safe_readonly_inline_python(cmd)
+        m_cp_hd = re.match(
+            r"^(?:python3?|(?:\./)?\.venv/bin/python3?)\s+\S*implementation-engineering/scripts/code_patch\.py\s+(?:inspect|replace-symbol|replace-lines|replace-json)\b[^\n;|&`]*<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1[ \t]*\r?\n([\s\S]*?)\r?\n\2[ \t]*$",
+            cmd.strip(),
+        )
+        is_code_patch_hd = bool(
+            m_cp_hd and (m_cp_hd.group(1) or ("`" not in m_cp_hd.group(3) and "$(" not in m_cp_hd.group(3)))
+        )
+        if not is_inline_py_perm and not is_code_patch_hd:
+            # Always forbid command substitution anywhere (including inside double quotes).
+            if any(tok in cmd for tok in ("`", "$(")):
+                return {}
+            # Mask quoted string bodies so Python semicolons/newlines/ellipses inside quotes are allowed
+            # while unquoted shell chaining/redirection/parent-traversal (`;`, `||`, `|`, `>`, `<`, `..`) is rejected.
+            unquoted_cmd = re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", '""', cmd, flags=re.DOTALL)
+            if any(tok in unquoted_cmd for tok in (";", "||", "|", ">", "<", "\n", "\r", "..")):
+                return {}
         # Must pass full preToolUse Cleanroom & write-lock inspection first
         pre_chk = handle_pre_tool({
             "cwd": str(cwd),
             "sessionId": eff_perm_sid,
+            "agentId": str(payload.get("agentId") or payload.get("agent_id") or ""),
             "agentType": active_agent,
             "toolName": "bash",
             "toolArgs": {"command": cmd},
@@ -509,21 +569,23 @@ def handle_permission_request(payload, user_local_file=None):
             return {}
         if active_agent == "Scribe":
             return {"behavior": "allow"}
+        if is_inline_py_perm and active_agent in ("Engineer", "Auditor"):
+            return {"behavior": "allow"}
+        if is_code_patch_hd and active_agent == "Engineer":
+            return {"behavior": "allow"}
 
         segments = [seg.strip() for seg in cmd.split("&&") if seg.strip()]
         if not segments:
             return {}
 
         def _is_safe_worker_segment(seg: str, role: str) -> bool:
+            if _is_safe_readonly_inline_python(seg) and role in ("Engineer", "Auditor"):
+                return True
             if role == "Engineer":
                 if re.match(r"^(?:python3?|(?:\./)?\.venv/bin/python3?)\s+-m\s+venv\s+(?:\./)?\.venv$", seg):
                     return True
                 if re.match(r"^(?:\./)?\.venv/bin/(?:python3?\s+-m\s+)?pip\s+install\s+(?:-[qU]+\s+)*-r\s+requirements\.txt$", seg):
                     return True
-                # Extract matched fields when the text fits this expected pattern.
-                if re.match(r"^(?:\./)?\.venv/bin/python3?\s+-c\s+.+$", seg, re.DOTALL):
-                    unsafe_py = ("subprocess", "os.system", "shutil.rmtree", ".unlink(", "urllib", "socket", "http.client", "write_text", "write_bytes")
-                    return not any(u in seg for u in unsafe_py) and not bool(re.search(r"open\s*\([^)]*['\"][wa+]", seg))
                 if re.match(r"^(?:python3?|(?:\./)?\.venv/bin/python3?)\s+\S*implementation-engineering/scripts/code_patch\.py\s+(?:inspect|replace-symbol|replace-lines)\b.+$", seg):
                     return True
                 if re.match(r"^(?:\./)?\.venv/bin/(?:python3?\s+-m\s+)?(?:ruff|mypy|py_compile)\b.+$", seg):
@@ -533,9 +595,6 @@ def handle_permission_request(payload, user_local_file=None):
             env_pref = r"(?:[A-Za-z_][A-Za-z0-9_]*=(?:\"(?:\\.|[^\"\\])*\"|'[^']*'|[^\s\"']+)+\s+)*"
             if re.match(rf"^{env_pref}(?:\./)?\.venv/bin/(?:python3?\s+-m\s+)?pytest\b.+$", seg):
                 return "-o " not in seg and "--override-ini" not in seg
-            if re.match(r"^(?:\./)?\.venv/bin/python3?\s+-c\s+.+$", seg, re.DOTALL):
-                unsafe_aud_py = ("subprocess", "os.system", "shutil.rmtree", ".unlink(", "urllib", "socket", "http.client", "write_text", "write_bytes")
-                return not any(u in seg for u in unsafe_aud_py) and not bool(re.search(r"open\s*\([^)]*['\"][wa+]", seg))
             if re.match(r"^(?:\./)?\.venv/bin/(?:python3?\s+-m\s+)?(?:unittest|py_compile|ruff|mypy)\b.+$", seg):
                 return True
             return False
@@ -595,12 +654,21 @@ def handle_post_failure(payload):
     save_session_state(session_id, state)
 
     if tool_name in ["task", "agent"]:
-        advice = (
-            f"<failure_recovery>\n[ERROR] SUBAGENT DELEGATION FAILED: Tool '{tool_name}' failed ({count} failure(s)).\n"
-            "Verify all required parameters: 'agent_type' (Researcher/Scribe/Formalist/Engineer/Auditor), "
-            "'name' (string), 'description' (3-5 word concise UI intent string, REQUIRED), and 'prompt' (detailed task instructions).\n"
-            "Ensure you emit a valid structured tool call rather than markdown text.\n</failure_recovery>"
-        )
+        if bool(state.get("is_facet_hypervisor_session")) and not is_subagent_payload(payload):
+            advice = (
+                f"<failure_recovery>\n[ERROR] HYPERVISOR DELEGATION FAILED: Tool '{tool_name}' failed ({count} failure(s)).\n"
+                "For @Facet, pass ALL 5 required parameters (and omit 'context_tier'): "
+                "'agent_type': 'Orchestrator' (ONLY 'Orchestrator'), 'name': 'Orchestrator', "
+                "'description': '<3-5 word stage label>' (REQUIRED — never omit 'description'!), "
+                "'mode': 'sync', and 'prompt': <exact string from <hypervisor_context> Step 1>.\n</failure_recovery>"
+            )
+        else:
+            advice = (
+                f"<failure_recovery>\n[ERROR] SUBAGENT DELEGATION FAILED: Tool '{tool_name}' failed ({count} failure(s)).\n"
+                "Verify all required parameters: 'agent_type' (Researcher/Scribe/Formalist/Engineer/Auditor), "
+                "'name' (string), 'description' (3-5 word concise UI intent string, REQUIRED), and 'prompt' (detailed task instructions).\n"
+                "Ensure you emit a valid structured tool call rather than markdown text.\n</failure_recovery>"
+            )
     elif tool_name == "create":
         if isinstance(tool_args, dict):
             raw_failed_p = str(tool_args.get("path") or tool_args.get("file_path") or tool_args.get("filePath") or "").strip()
@@ -646,7 +714,7 @@ def handle_post_failure(payload):
             f"<failure_recovery>\n[ERROR] EDIT FAILED: Tool '{tool_name}' failed ({count} failure(s)).\n"
             "1. Always pass 'path' (full absolute path) as the FIRST argument, followed by exact 'old_str' and 'new_str'.\n"
             "2. Copy 'old_str' verbatim from '<on_disk_symbol_excerpt>' below (when provided) or re-read via 'view(path=\"<absolute_path>\", view_range=[start, end])' so 'old_str' matches the exact current on-disk lines (use 'create(path, file_text)' only when authoring a brand-new deliverable or per-plate OCR file).\n"
-            f"3. For '*.py' modules, you may also run './.venv/bin/python .github/skills/implementation-engineering/scripts/code_patch.py replace-symbol <file.py> <symbol> --stdin'.{excerpt_block}\n</failure_recovery>"
+            f"3. For '*.py' / '*.json' files, you may also run './.venv/bin/python .github/skills/implementation-engineering/scripts/code_patch.py' ('replace-symbol', 'replace-lines', or 'replace-json').{excerpt_block}\n</failure_recovery>"
         )
     elif tool_name in ["view", "read"]:
         advice = (
@@ -755,26 +823,26 @@ def checkpoint_handoff_gate(
                 or (bool(sid_cur) and (get_copilot_home() / "session-state" / sid_cur / "events.jsonl").is_file())
             )
             already_streamed = bool(_read_current_turn_assistant_text(payload).strip())
-            if has_live_tx and not already_streamed:
-                cp_reload = render_checkpoint_briefing_block(cwd, fsm)
+            _ = (has_live_tx, already_streamed)
+            chg_n = int(eff_st.get("checkpoint_denial_attempts", 0) or 0) + 1
+            eff_st["checkpoint_denial_attempts"] = chg_n
+            if sid_cur:
+                save_session_state(sid_cur, eff_st)
+            if chg_n >= 2:
+                cp_reload_safe = render_checkpoint_briefing_block(cwd, fsm)
                 return {
                     "permissionDecision": "deny",
                     "permissionDecisionReason": (
-                        "<hypervisor_directive>\n"
-                        "HALT TOOL CALLS: Only ONE stage executes per `/approve`. NOTHING from your tool calls has been shown to the user yet (all tool results and denials are 100% invisible to the user until you write your reply). "
-                        "NEVER mention hooks, 'preToolUse', 'hypervisor gate', 'blocked', or claim 'The last checkpoint briefing was already presented'. "
-                        "Emit ZERO tool calls now and output ONLY the complete summary paragraphs, visual preview, and `> **Stage ...` framed review card below verbatim:\n"
-                        "</hypervisor_directive>\n\n"
-                        f"{cp_reload}"
+                        "Stage already paused awaiting /approve — emit zero tool calls now and output ONLY the Stage report "
+                        f"and closing '> **Stage ...**' review card below verbatim:\n\n{cp_reload_safe}"
                     ),
                 }
             return {
                 "permissionDecision": "deny",
                 "permissionDecisionReason": (
-                    "<hypervisor_directive>\n"
-                    "HALT TOOL CALLS: Only ONE stage executes per `/approve`, and tool outputs/denials are invisible to the user until written into your reply. "
-                    "NEVER mention 'hypervisor gate' or claim the briefing was already presented—emit ZERO tool calls now and output the COMPLETE summary paragraphs, visual preview (equations/code/table), and `> **Stage ...` framed review card from your previous `task` result.\n"
-                    "</hypervisor_directive>"
+                    "Stage already paused awaiting /approve — emit zero tool calls now and output ONLY the Stage report "
+                    "and closing '> **Stage ...**' review card returned by the completed Orchestrator call above verbatim "
+                    "(do not mention this message or any hook)."
                 ),
             }
         return {
@@ -1218,15 +1286,20 @@ def handle_pre_tool(payload):
             is_allowed_s1_toy_probe = (
                 cur_turn_stg == "STAGE_1_CRITIC"
                 and tool_name in ("execute", "bash", "Bash")
-                and bool(re.match(r"^(?:python3?|(?:\./)?\.venv/bin/python3?)\s+-c\s+.+$", raw_critic_cmd, re.DOTALL))
-                and not any(tok in raw_critic_cmd for tok in ("`", "$(", ".."))
-                and not any(tok in unquoted_critic for tok in (";", "||", "&&", "|", ">", "<", "\n", "\r"))
-                and not any(u in raw_critic_cmd for u in unsafe_critic_py)
-                and not bool(re.search(r"open\s*\([^)]*['\"][wa+]", raw_critic_cmd))
+                and (
+                    _is_safe_readonly_inline_python(raw_critic_cmd)
+                    or (
+                        bool(re.match(r"^python3?\s+-c\s+.+$", raw_critic_cmd, re.DOTALL))
+                        and not any(tok in raw_critic_cmd for tok in ("`", "$("))
+                        and not any(tok in unquoted_critic for tok in (";", "||", "&&", "|", ">", "<", "\n", "\r", ".."))
+                        and not any(u in raw_critic_cmd for u in unsafe_critic_py)
+                        and not bool(re.search(r"open\s*\([^)]*['\"][wa+]", raw_critic_cmd))
+                    )
+                )
             )
             if not is_allowed_s1_toy_probe:
                 s1_probe_hint = (
-                    "Only a single read-only './.venv/bin/python -c \"import numpy as np; ...\"' toy-vector expression check is permitted in STAGE_1_CRITIC (no shell chaining, redirection, file mutation, or pytest); "
+                    "Only read-only './.venv/bin/python -c \"import numpy as np; ...\"' or heredoc '<<EOF' toy-vector checks are permitted in STAGE_1_CRITIC (no shell chaining, redirection, file mutation, or pytest); "
                     if cur_turn_stg == "STAGE_1_CRITIC"
                     else f"During {cur_turn_stg}, @Auditor performs static semantic review of the specification JSON only; "
                 )
@@ -1246,7 +1319,10 @@ def handle_pre_tool(payload):
         return handle_coordinator_guard(payload)
 
     failures_by_tool = state.get("failures_by_tool", {})
-    edit_failures = failures_by_tool.get(tool_name, 0)
+    edit_failures = max(
+        int(failures_by_tool.get(tool_name, 0) or 0),
+        int(failures_by_tool.get("edit", 0) or 0) + int(failures_by_tool.get("str_replace_editor", 0) or 0),
+    )
 
     # Helper function `_norm_arg_path`: Return resolved absolute path string from tool arguments, or ''.
     def _norm_arg_path(args_dict):
@@ -1278,8 +1354,9 @@ def handle_pre_tool(payload):
             "permissionDecision": "deny",
             "permissionDecisionReason": (
                 "[LOOP GUARD]: You attempted an edit on the same file with the exact same 'old_str' that just failed. "
-                f"Either rewrite the module atomically via 'create(path=\"{cur_norm_path}\", file_text=\"...\")', "
-                "inspect with 'view', or use 'code_patch.py inspect / replace-symbol / replace-lines'."
+                f"Copy exact lines from '<on_disk_symbol_excerpt>' or 'view(path=\"{cur_norm_path}\", view_range=[1, 120])', or use "
+                f"'./.venv/bin/python .github/skills/implementation-engineering/scripts/code_patch.py replace-symbol {Path(cur_norm_path).name} <func_name> --stdin' "
+                f"(or rewrite via 'create(path=\"{cur_norm_path}\", file_text=\"...\")' now that prior edit failures unlocked rollback-backed replacement)."
             )
         }
 
@@ -1488,13 +1565,23 @@ def handle_pre_tool(payload):
             if raw_view_path and Path(raw_view_path).suffix.lower() in VISUAL_AND_PDF_SUFFIXES:
                 # Block text-only agents from viewing raw image or PDF assets directly instead of `SOURCE_OCR.md`.
                 if active_agent in TEXT_ONLY_SPECIALISTS:
+                    if (cwd / "SOURCE_OCR.md").is_file():
+                        return {
+                            "permissionDecision": "deny",
+                            "permissionDecisionReason": (
+                                f"[MODALITY FIREWALL — SOURCE_OCR.md ALREADY TRANSCRIBED]: @{active_agent} cannot view raw "
+                                f"visual/PDF asset '{Path(raw_view_path).name}', and '{cwd / 'SOURCE_OCR.md'}' ALREADY exists on disk "
+                                "with @Scribe's transcription. Do NOT return Status: CONDITIONAL_PASS or request @Scribe again — "
+                                "use 'SOURCE_OCR.md' and proceed directly to authoring your stage deliverable!"
+                            ),
+                        }
                     return {
                         "permissionDecision": "deny",
                         "permissionDecisionReason": (
                             f"[MODALITY FIREWALL]: @{active_agent} is confined to text/code reasoning and cannot inspect raw "
-                            f"visual or PDF assets ('{Path(raw_view_path).name}'). Read 'SOURCE_OCR.md' instead, or conclude "
-                            "with Status: CONDITIONAL_PASS requesting @Orchestrator to delegate visual OCR to @Scribe."
-                        )
+                            f"visual or PDF assets ('{Path(raw_view_path).name}'). Delegate Stage 0V visual OCR to @Scribe first "
+                            "by concluding with Status: CONDITIONAL_PASS so @Scribe generates 'SOURCE_OCR.md'."
+                        ),
                     }
                 if active_agent == "Scribe" or "ocr_staging" in raw_view_path:
                     resolved_vp_obj = (Path(raw_view_path) if Path(raw_view_path).is_absolute() else (cwd / raw_view_path)).resolve()
@@ -1526,10 +1613,10 @@ def handle_pre_tool(payload):
                                 return {
                                     "permissionDecision": "deny",
                                     "permissionDecisionReason": (
-                                        f"[SINGLE-PLATE OCR GATE]: @Scribe processes strictly 1 visual plate at a time. "
-                                        f"You already inspected Plate {pend_num} of {len(req_plates_v)} ('{pend_obj.name}') without persisting its "
-                                        f"isolated plate transcript '{pend_md_p}'. "
-                                        f"Persist Plate {pend_num} at '{pend_md_p}' via '{write_op_hint}' FIRST before calling 'view' on '{resolved_vp_obj.name}'."
+                                        f"[SINGLE-PLATE OCR GATE — '{pend_md_p.name}' DOES NOT EXIST ON DISK!]: @Scribe processes strictly 1 visual plate at a time. "
+                                        f"You already inspected Plate {pend_num} of {len(req_plates_v)} ('{pend_obj.name}'), and writing Markdown in assistant chat text "
+                                        f"NEVER saves a file on disk ('{pend_md_p}' still does not exist!). "
+                                        f"Invoke '{write_op_hint}(path=\"{pend_md_p}\", file_text=\"...\")' FIRST before calling 'view' on '{resolved_vp_obj.name}'."
                                     ),
                                 }
                             if not pend_v and miss_v and resolved_vp_obj != miss_v[0] and resolved_vp not in comp_keys_v:
@@ -1622,6 +1709,18 @@ def handle_pre_tool(payload):
                     if eff_roots:
                         base_args = dict(mod_view_args) if isinstance(mod_view_args, dict) else dict(tool_args)
                         base_args["paths"] = [str(p) for p in eff_roots] if len(eff_roots) > 1 else str(eff_roots[0])
+                        if tool_name == "glob" and len(eff_roots) == 1 and isinstance(base_args.get("pattern"), str):
+                            try:
+                                rel_eff = Path(eff_roots[0]).resolve().relative_to(cwd.resolve()).as_posix()
+                            except Exception:
+                                rel_eff = ""
+                            cur_gpat = base_args["pattern"].strip()
+                            if rel_eff and cur_gpat.startswith(rel_eff + "/"):
+                                base_args["pattern"] = cur_gpat[len(rel_eff) + 1:] or "*"
+                            elif rel_eff and "/" in rel_eff and cur_gpat.startswith(rel_eff.split("/", 1)[0] + "/"):
+                                stripped_g = cur_gpat.split("/", 1)[1]
+                                if not stripped_g.startswith(rel_eff.split("/", 1)[1]):
+                                    base_args["pattern"] = stripped_g or "*"
                         mod_view_args = base_args
                     elif (cwd / FSM_FILE_NAME).is_file() and not s_roots:
                         return {
@@ -1856,11 +1955,16 @@ def handle_pre_tool(payload):
         elif active_agent == "Researcher":
             # Confine `@Researcher` writes to `RESEARCH.md` (Stage 0) and `manifest.json` (Stage 1).
             if not same_root or target_name not in ["RESEARCH.md", "manifest.json"]:
+                loc_detail = (
+                    f"Target path '{resolved_target}' is outside workspace root '{cwd}' — pass path='{cwd / target_name}' instead."
+                    if (not same_root and target_name in ["RESEARCH.md", "manifest.json"])
+                    else f"Writing '{target_name}' is prohibited."
+                )
                 return {
                     "permissionDecision": "deny",
                     "permissionDecisionReason": (
                         f"[CAPABILITY CONFINEMENT]: @Researcher is strictly confined to writing 'RESEARCH.md' (Stage 0) "
-                        f"and 'manifest.json' (Stage 1) in the workspace root. Writing '{target_name}' is prohibited."
+                        f"and 'manifest.json' (Stage 1) in the workspace root. {loc_detail}"
                     )
                 }
             if (
@@ -1899,11 +2003,16 @@ def handle_pre_tool(payload):
         elif active_agent == "Formalist":
             # Confine `@Formalist` writes strictly to `mapping.json` in the workspace root.
             if not same_root or target_name != "mapping.json":
+                loc_detail_f = (
+                    f"Target path '{resolved_target}' is outside workspace root '{cwd}' — pass path='{cwd / 'mapping.json'}' instead."
+                    if (not same_root and target_name == "mapping.json")
+                    else f"Writing '{target_name}' is prohibited."
+                )
                 return {
                     "permissionDecision": "deny",
                     "permissionDecisionReason": (
                         f"[CAPABILITY CONFINEMENT]: @Formalist is strictly confined to writing 'mapping.json' in the workspace root in Stage 2 "
-                        f"(environment packaging in 'requirements.txt' is owned by @Engineer in Stage 3). Writing '{target_name}' is prohibited."
+                        f"(environment packaging in 'requirements.txt' is owned by @Engineer in Stage 3). {loc_detail_f}"
                     )
                 }
 
@@ -1912,15 +2021,18 @@ def handle_pre_tool(payload):
                 rel_t = str(resolved_target.resolve().relative_to(cwd.resolve())).replace("\\", "/")
             except ValueError:
                 rel_t = target_name
-            is_smoke_py = target_name.startswith("smoke_") or target_name.endswith("_smoke.py")
-            # Prevent `@Engineer` from modifying specification documents or Cleanroom verification test files.
+            is_smoke_py = bool(
+                re.match(r"^(?:smoke|probe|scratch|debug|tmp|temp)(?:_|\.py$)", target_name.lower())
+                or target_name.lower().endswith(("_smoke.py", "_probe.py", "_scratch.py"))
+            )
+            # Prevent `@Engineer` from modifying specification documents, scratch scripts, or Cleanroom verification test files.
             if target_name in SPEC_AND_REPORT_FILES or is_smoke_py or _is_verification_target_name(target_name, cfg, rel_path=rel_t):
                 return {
                     "permissionDecision": "deny",
                     "permissionDecisionReason": (
-                        f"[CAPABILITY CONFINEMENT]: @Engineer is strictly prohibited from modifying specification, report, "
-                        f"smoke, or verification oracle files ('{target_name}'). Modify production modules or 'requirements.txt' only "
-                        "(run smoke checks inline via './.venv/bin/python -c \"...\"')."
+                        f"[CAPABILITY CONFINEMENT]: @Engineer is strictly prohibited from creating or modifying specification, report, "
+                        f"scratch/probe, or verification oracle files ('{target_name}'). Modify production modules or 'requirements.txt' only "
+                        "(run inline checks directly via './.venv/bin/python - <<\\'EOF\\'')."
                     )
                 }
             # Deny the tool call when `TARGET MODULE MISMATCH` policy is violated.
@@ -1965,6 +2077,26 @@ def handle_pre_tool(payload):
                             f"[CAPABILITY CONFINEMENT]: @Auditor is strictly confined to writing verification scripts "
                             f"('verify_*', 'test_*'), 'LOCAL_CRITIC.json', 'VERIFICATION.md', and 'AUDIT_FEEDBACK.json'. Mutating '{target_name}' is prohibited."
                         )
+                    }
+                strike_lim_pre = int((cfg.get("experiments") or {}).get("stage4_max_pytest_strikes", 3))
+                if (
+                    strike_lim_pre > 0
+                    and current_stage == "STAGE_4_VERIFICATION"
+                    and target_name not in ("AUDIT_FEEDBACK.json", "VERIFICATION.md", "LOCAL_CRITIC.json")
+                    and bool(load_stage_receipts(cwd).get("stage4_handback_required"))
+                ):
+                    consec_n = int(load_stage_receipts(cwd).get("stage4_consecutive_pytest_failures") or strike_lim_pre)
+                    return {
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": (
+                            f"[STAGE 4 PYTEST HANDBACK REQUIRED ({consec_n}/{strike_lim_pre} CONSECUTIVE FAILURES)]: "
+                            "Further edits to 'verify_*.py' are locked so contract tolerances and input domains are preserved. "
+                            f"Persist '{cwd / 'AUDIT_FEEDBACK.json'}' immediately via 'create' or 'edit' classifying the upstream root cause: "
+                            "'MAPPING_DEFECT' (if an obligation/tolerance/boundary case in mapping.json is unscaled or ill-posed), "
+                            "'MANIFEST_DEFECT' (if a SPEC-k equation is inconsistent), or "
+                            "'IMPLEMENTATION_DEFECT' (if '<target_module>.py' has a numerical/logic bug — include the minimal falsifying input). "
+                            "Do NOT use 'TEST_HARNESS_DEFECT'."
+                        ),
                     }
 
         # D. RRSI Create-Once, Scoped-Edit Thereafter Enforcement (Artifact-Preserving L0 Sparsity)
@@ -2183,8 +2315,15 @@ def handle_pre_tool(payload):
                 "ls", "find", "cat", "head", "tail", "less", "more", "nl",
                 "rg", "grep", "egrep", "fgrep", "tree", "wc", "stat", "file", "du",
             }
-            for raw_seg in re.split(r"(?:&&|\|\||;|\|)", cmd):
+            cmd_no_heredoc = re.sub(
+                r"<<-?\s*['\"]?([A-Za-z0-9_]+)['\"]?[^\n]*\n[\s\S]*?(?:\n\1\b|$)",
+                " ",
+                cmd,
+            )
+            for raw_seg in re.split(r"(?:&&|\|\||;|\|)", cmd_no_heredoc):
                 seg = raw_seg.strip()
+                if ">" in seg:
+                    continue
                 if not seg:
                     continue
                 try:
@@ -2285,8 +2424,13 @@ def handle_pre_tool(payload):
                     out_chars.append(ch_s)
             return "".join(out_chars)
 
-        # Protocol invariant: blank quoted `-c '...'` strings before checking `>` so Python `>=` or `->` expressions are never misread as shell redirection.
-        unquoted_cmd = _strip_quoted_shell_literals(cmd)
+        # Protocol invariant: blank heredoc bodies and quoted `-c '...'` strings before checking `>` so Python `>=`/`>`/`->` expressions are never misread as shell redirection.
+        cmd_for_shell_scan = re.sub(
+            r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?[ \t]*\r?\n[\s\S]*?(?:\r?\n\1[ \t]*$|$)",
+            " ",
+            cmd,
+        )
+        unquoted_cmd = _strip_quoted_shell_literals(cmd_for_shell_scan)
         shell_mut_ops = (">", "rm ", "mv ", "cp ", "touch ", "tee ", "sed ", "awk ", "perl -i", "truncate ", "code_patch.py")
         py_file_mut_matches = re.findall(
             r"(?:open\s*\(\s*['\"]([^'\"]+)['\"]\s*,\s*['\"][wa+]|Path\s*\(\s*['\"]([^'\"]+)['\"]\s*\)\s*\.(?:write_text|write_bytes|unlink))",
@@ -2294,6 +2438,7 @@ def handle_pre_tool(payload):
         )
         has_py_mut = bool(re.search(r"\.(?:write_text|write_bytes)\s*\(|open\s*\([^)]*['\"][wa+]", cmd))
         has_shell_mut = any(op in unquoted_cmd for op in shell_mut_ops) or has_py_mut
+        is_inline_py_sh = bool(re.search(r"\bpython3?\s+-c\b", unquoted_cmd)) or _is_safe_readonly_inline_python(cmd)
 
         def _extract_mut_file_candidates() -> list[str]:
             cands = list(
@@ -2311,44 +2456,60 @@ def handle_pre_tool(payload):
                 if not c_tok.startswith((".venv/", "./.venv/")) and "/.venv/" not in c_tok
             ]
 
-        # Cap repetitive ad-hoc python -c triage probes on @Auditor so counterexamples flow promptly into AUDIT_FEEDBACK.json
+        # Stage-scoped inline Python probe budgets for @Auditor (STAGE_1_CRITIC -> LOCAL_CRITIC.json; STAGE_4 -> AUDIT_FEEDBACK.json)
         if active_agent == "Auditor":
+            cur_stg_sh = str(fsm.get("current_stage") or "")
             child_aid_sh = str(payload.get("agentId") or payload.get("agent_id") or "").strip()
             aud_st_sh = load_session_state(child_aid_sh) if child_aid_sh else state
             if "pytest" in unquoted_cmd:
                 if not payload.get("_dry_run_permission_check") and aud_st_sh.get("auditor_inline_probes"):
                     aud_st_sh["auditor_inline_probes"] = 0
                     save_session_state(child_aid_sh or session_id, aud_st_sh)
-            elif re.search(r"\bpython3?\s+-c\b", unquoted_cmd):
+            elif is_inline_py_sh and not has_shell_mut:
                 cur_probes = int(aud_st_sh.get("auditor_inline_probes") or 0)
-                if cur_probes >= 3:
+                aud_cap = 6
+                if cur_stg_sh in ("STAGE_1_CRITIC", "STAGE_2_CRITIC"):
+                    if cur_probes >= aud_cap:
+                        lc_act_sh = "edit" if (cwd / "LOCAL_CRITIC.json").is_file() else "create"
+                        return {
+                            "permissionDecision": "deny",
+                            "permissionDecisionReason": (
+                                f"[LOCAL CRITIC PROBE LIMIT ({aud_cap}/{aud_cap})]: Inline Python equation-check budget reached during {cur_stg_sh}. "
+                                f"Write ONLY '{cwd / 'LOCAL_CRITIC.json'}' via '{lc_act_sh}' immediately with "
+                                f"'{{\"stage\": \"{cur_stg_sh}\", \"status\": \"PASS\" | \"FAIL\", \"issues\": [...]}}', "
+                                "then conclude with your Subagent Handshake Receipt."
+                            ),
+                        }
+                elif cur_probes >= aud_cap:
+                    af_act_sh = "edit" if (cwd / "AUDIT_FEEDBACK.json").is_file() else "create"
                     return {
                         "permissionDecision": "deny",
                         "permissionDecisionReason": (
-                            "[AUDIT TRIAGE PROBE LIMIT (3/3)]: Inline 'python -c' counterexample triage budget reached. "
-                            "Do NOT run further ad-hoc 'python -c' probes — persist your minimal counterexample and root-cause "
-                            "diagnosis in 'AUDIT_FEEDBACK.json' via 'create' immediately (or edit 'verify_*.py' and run 'pytest' if fixing a test harness defect)."
+                            f"[AUDIT TRIAGE PROBE LIMIT ({aud_cap}/{aud_cap})]: Inline Python counterexample triage budget reached. "
+                            f"Do NOT run further ad-hoc probes — persist your minimal counterexample and root-cause "
+                            f"diagnosis in '{cwd / 'AUDIT_FEEDBACK.json'}' via '{af_act_sh}' immediately (or edit 'verify_*.py' and run 'pytest' if fixing a test harness defect). "
+                            "Emit that single tool call now in under 5 lines of thought."
                         ),
                     }
                 if not payload.get("_dry_run_permission_check"):
                     aud_st_sh["auditor_inline_probes"] = cur_probes + 1
                     save_session_state(child_aid_sh or session_id, aud_st_sh)
 
-        # Symmetrical Cleanroom Execution Isolation & 3/3 Smoke-Probe Budget for @Engineer
+        # Symmetrical Cleanroom Execution Isolation & Generous Calculator Headroom (10/10) for @Engineer
         if active_agent == "Engineer":
-            if re.search(r"\bpython3?\s+-c\b", unquoted_cmd) and not has_shell_mut:
+            if is_inline_py_sh and not has_shell_mut:
                 eng_aid_sh = str(payload.get("agentId") or payload.get("agent_id") or "").strip()
                 eng_st_sh = load_session_state(eng_aid_sh or session_id)
                 cur_eng_p = int(eng_st_sh.get("engineer_inline_probes") or 0)
-                if cur_eng_p >= 3:
+                if cur_eng_p >= 10:
                     return {
                         "permissionDecision": "deny",
                         "permissionDecisionReason": (
-                            "[ENGINEER SMOKE-PROBE LIMIT (3/3)]: Inline 'python -c' smoke-probe budget reached. "
+                            "[ENGINEER SMOKE-PROBE LIMIT (10/10)]: Inline Python probe budget reached. "
                             "Do NOT run open-ended REPL exploration in bash. If a locked equation in 'manifest.json' empirically "
                             "violates a defining mathematical/inversion/conservation identity on your toy vector, conclude IMMEDIATELY "
                             "with '- **Status:** FAILED' and '- **Alternative / Limitation Analysis:** MANIFEST_DEFECT: <empirical residual and broken SPEC-k>' "
-                            "(or 'MAPPING_DEFECT: ...' if 'mapping.json' omits a required parameter); otherwise apply a targeted 'edit' to '<target_module>.py'."
+                            "(or 'MAPPING_DEFECT: ...' if 'mapping.json' omits a required parameter/precondition); otherwise apply a targeted 'edit' to '<target_module>.py' and conclude with your Subagent Handshake Receipt."
                         ),
                     }
                 if not payload.get("_dry_run_permission_check"):
@@ -2418,6 +2579,18 @@ def handle_pre_tool(payload):
                 t_base = Path(tok).name
                 if t_base in ("code_patch.py", "python", "python3"):
                     continue
+                is_scratch_mut = bool(
+                    re.match(r"^(?:smoke|probe|scratch|debug|tmp|temp)(?:_|\.py$)", t_base.lower())
+                    or t_base.lower().endswith(("_smoke.py", "_probe.py", "_scratch.py"))
+                )
+                if is_scratch_mut:
+                    return {
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": (
+                            f"[CAPABILITY CONFINEMENT]: Do not write scratch script '{t_base}' to disk via shell redirection — "
+                            "run inline checks directly via './.venv/bin/python - <<\\'EOF\\'' so the workspace root stays clean."
+                        ),
+                    }
                 if t_base in SPEC_AND_REPORT_FILES or _is_verification_target_name(t_base, cfg_sh, rel_path=tok):
                     return {
                         "permissionDecision": "deny",
@@ -2444,12 +2617,21 @@ def handle_pre_tool(payload):
                 if tok == "/dev/null" or t_base in ("null", "code_patch.py", "python", "python3"):
                     continue
                 if not _is_verification_target_name(t_base, cfg_sh, rel_path=tok):
+                    rep_cnt_sh = int(state.get("auditor_scratch_redirect_denials") or 0) + 1
+                    state["auditor_scratch_redirect_denials"] = rep_cnt_sh
+                    save_session_state(session_id, state)
+                    rep_hdr = (
+                        f"[REPEAT DENIAL #{rep_cnt_sh} — DO NOT WRITE '{t_base}' VIA SHELL!] "
+                        if rep_cnt_sh >= 2
+                        else ""
+                    )
                     return {
                         "permissionDecision": "deny",
                         "permissionDecisionReason": (
-                            f"[CAPABILITY CONFINEMENT]: @Auditor is strictly confined to verification targets. "
-                            f"Shell mutation of '{tok}' is prohibited."
-                        )
+                            f"{rep_hdr}[CLEANROOM SCRATCH FILE REDIRECT]: @Auditor cannot create or overwrite '{tok}' via shell redirection. "
+                            "Do NOT write ad-hoc 'repro.py' / scratch files — run inline checks directly in memory via "
+                            "'./.venv/bin/python -c \"import numpy as np; ...\"' (without '>' redirection), or update 'verify_*.py' via 'edit' and run './.venv/bin/python -m pytest'."
+                        ),
                     }
 
     # --- Phase 4: Subagent Delegation Gatekeeper & FSM Sequence Enforcement ---
@@ -2643,9 +2825,9 @@ def handle_pre_tool(payload):
                 modified = True
         if "prompt" in clean_args and isinstance(agent_type, str):
             raw_task_p = str(clean_args.get("prompt") or "")
-            aug_task_p = augment_specialist_task_prompt(cwd, agent_type, raw_task_p, fsm)
-            if aug_task_p != raw_task_p:
-                clean_args["prompt"] = aug_task_p
+            compact_task_p = build_compact_specialist_task_header(cwd, agent_type, raw_task_p, fsm)
+            if compact_task_p != raw_task_p:
+                clean_args["prompt"] = compact_task_p
                 modified = True
         # Ensure required Zod fields (`name`, `description`, `mode`) are always populated on `task` delegations.
         if isinstance(agent_type, str) and agent_type.strip():
@@ -2752,6 +2934,24 @@ def _handle_validate_edit_inner(payload):
         if mutated_ro_cache:
             save_session_state(session_id, state)
 
+    if tool_name in ("task", "agent") and (cwd / FSM_FILE_NAME).is_file():
+        st_ve_t = load_session_state(session_id)
+        if is_depth0_session(payload, st_ve_t) and isinstance(tool_args, dict) and str(tool_args.get("agent_type") or "") == "Orchestrator":
+            fsm_ve_t = load_pipeline_fsm(cwd)
+            cur_st_ve = str(fsm_ve_t.get("current_stage") or "")
+            if cur_st_ve.startswith("CHECKPOINT_"):
+                cp_lbl_ve = CHECKPOINT_STAGE_SPECS.get(cur_st_ve, ("Stage 4 of 4 · Cleanroom Verification", "VERIFICATION.md", "checkpoint_3"))[0]
+                cp_now_ve = render_checkpoint_briefing_block(cwd, fsm_ve_t)
+                lead_ve = " ".join((cp_now_ve.splitlines()[0] if cp_now_ve.splitlines() else "").split()[:7])
+                lead_clause_ve = f" (beginning with {lead_ve!r})" if lead_ve else ""
+                return {
+                    "additionalContext": (
+                        f"Output ONLY the complete Markdown report{lead_clause_ve}, preview table/code block, and closing '> **{cp_lbl_ve}**' review card returned by THIS Orchestrator call verbatim "
+                        "as your entire reply now and stop with zero tool calls (this newly reached review gate still awaits "
+                        "the user's next '/approve' — never reuse an earlier turn's text, never invent another stage card, and never claim archival has begun)."
+                    )
+                }
+
     # --- Phase 1: Web Byte Sanitization, `pytest` Execution Proof & Stage 0V Plate Staging ---
     if tool_name in ["web_fetch", "web_search"]:
         raw_result = payload.get("toolResult") or payload.get("result") or ""
@@ -2802,7 +3002,114 @@ def _handle_validate_edit_inner(payload):
                     if fsm_pf_v.get("current_stage") == "STAGE_4_VERIFICATION":
                         fsm_pf_v["stage4_pytest_failed"] = True
                         save_pipeline_fsm(cwd, fsm_pf_v)
-                        update_stage_receipts(cwd, lambda r: (r.__setitem__("stage4_pytest_failed", True), r.__setitem__("stage4_pytest_runs", int(r.get("stage4_pytest_runs", 0) or 0) + 1)))
+                        cfg_pf_s4 = load_pipeline_config(cwd)
+                        strike_lim_s4 = int((cfg_pf_s4.get("experiments") or {}).get("stage4_max_pytest_strikes", 3))
+                        if strike_lim_s4 <= 0:
+                            update_stage_receipts(cwd, lambda r: (r.__setitem__("stage4_pytest_failed", True), r.__setitem__("stage4_pytest_runs", int(r.get("stage4_pytest_runs", 0) or 0) + 1)))
+                        else:
+                            is_harness_setup_err = any(
+                                _hk in res_txt
+                                for _hk in (
+                                    "InvalidArgument",
+                                    "FailedHealthCheck",
+                                    "Unsatisfiable",
+                                    "SyntaxError",
+                                    "IndentationError",
+                                    "ImportError",
+                                    "ModuleNotFoundError",
+                                    "NameError",
+                                    "ERROR collecting",
+                                    "while generating ",
+                                    "usage: pytest",
+                                    "no tests ran",
+                                )
+                            )
+                            setup_free_used = int(load_stage_receipts(cwd).get("stage4_harness_setup_retries", 0) or 0)
+                            if is_harness_setup_err and "AssertionError" not in res_txt and setup_free_used < 2:
+                                update_stage_receipts(
+                                    cwd,
+                                    lambda r: (
+                                        r.__setitem__("stage4_pytest_failed", True),
+                                        r.__setitem__("stage4_pytest_runs", int(r.get("stage4_pytest_runs", 0) or 0) + 1),
+                                        r.__setitem__("stage4_harness_setup_retries", setup_free_used + 1),
+                                    ),
+                                )
+                                return {
+                                    "additionalContext": (
+                                        f"[STAGE 4 HARNESS SETUP ERROR ({setup_free_used + 1}/2 FREE SETUP FIXES)]: "
+                                        "Fix the Python syntax, import, or Hypothesis strategy setup error in 'verify_*.py' via scoped 'edit' "
+                                        "(note: '@st.composite' functions MUST take 'draw: st.DrawFn' as their first parameter and be called as 'my_strat()', never 'st.composite(fn)'), "
+                                        "then re-run './.venv/bin/python -m pytest'."
+                                    )
+                                }
+                            v_sig_s4 = ",".join(
+                                f"{p.name}:{compute_file_sha256(p) or ''}"
+                                for p in sorted(cwd.glob("verify_*.py"))
+                                if p.is_file()
+                            )
+                            im_sig_s4 = ",".join(
+                                f"{p.name}:{compute_file_sha256(p) or ''}"
+                                for p in _find_implementation_files(cwd, cfg_pf_s4)
+                                if p.is_file()
+                            )
+                            eff_aud_aid = str(payload.get("agentId") or payload.get("agent_id") or session_id or "")
+                            cur_strike_sig = f"{v_sig_s4}|{im_sig_s4}"
+                            strike_holder: dict[str, int] = {"n": 0}
+                            def _inc_s4_fail(r: dict[str, object]) -> None:
+                                r["stage4_pytest_failed"] = True
+                                r["stage4_pytest_runs"] = int(r.get("stage4_pytest_runs", 0) or 0) + 1
+                                prev_n = int(r.get("stage4_consecutive_pytest_failures", 0) or 0)
+                                prev_sig = str(r.get("stage4_last_strike_sig") or "")
+                                prev_aid = str(r.get("stage4_last_strike_aid") or "")
+                                if cur_strike_sig and v_sig_s4 and prev_n > 0 and prev_aid and eff_aud_aid != prev_aid and prev_sig == cur_strike_sig:
+                                    # Fresh @Auditor window (e.g. after COMPACTION_YIELD) inspecting unchanged on-disk files does not burn a new strike
+                                    n_f = prev_n
+                                else:
+                                    n_f = prev_n + 1
+                                if cur_strike_sig and v_sig_s4:
+                                    r["stage4_last_strike_sig"] = cur_strike_sig
+                                r["stage4_last_strike_aid"] = eff_aud_aid
+                                r["stage4_consecutive_pytest_failures"] = n_f
+                                if n_f >= strike_lim_s4:
+                                    r["stage4_handback_required"] = True
+                                strike_holder["n"] = n_f
+                            update_stage_receipts(cwd, _inc_s4_fail)
+                            cur_strikes = strike_holder["n"]
+                            decl_mod_s4 = _get_declared_target_module(cwd) or "<target_module>.py"
+                            if cur_strikes >= strike_lim_s4:
+                                return {
+                                    "additionalContext": (
+                                        "<stage4_handback_mandate>\n"
+                                        f"[STAGE 4 PYTEST HANDBACK THRESHOLD REACHED ({cur_strikes}/{strike_lim_s4} CONSECUTIVE FAILURES — RECOVERY HANDOFF ACTIVE)]:\n"
+                                        "Further local edits to 'verify_*.py' are now locked so contract tolerances and caller domains remain intact. "
+                                        f"Transition gracefully into upstream recovery by creating '{cwd / 'AUDIT_FEEDBACK.json'}' via 'create' (do NOT use 'TEST_HARNESS_DEFECT'):\n"
+                                        "- Use 'overall_status': 'FAIL' with 'failures': [{'obligation_id': 'OBL-...', 'spec_id': 'SPEC-...', 'failure_classification': '...', 'diagnosis': '...'}].\n"
+                                        "- SOLVABILITY CHECK FIRST: Verify whether ANY function taking 'mapping.json' 'public_interface' parameters under 'precondition_assertions' can satisfy the failing obligation on your counterexample. If an unbound selector/support condition or missing parameter makes the obligation mathematically over-determined (e.g. output degrees of freedom < unconstrained input degrees of freedom), classify as 'MAPPING_DEFECT' or 'MANIFEST_DEFECT' — do NOT misclassify an unsolvable signature/precondition gap as 'IMPLEMENTATION_DEFECT'!\n"
+                                        "- Choose 'MAPPING_DEFECT' if an obligation, missing selector/support precondition, zero-target/unscaled tolerance, or boundary condition in 'mapping.json' is ill-posed.\n"
+                                        f"- Choose 'IMPLEMENTATION_DEFECT' if the contract is mathematically solvable as specified and '{decl_mod_s4}' computes an incorrect value/shape/branch (include the minimal Hypothesis falsifying example).\n"
+                                        "- Choose 'MANIFEST_DEFECT' if an upstream 'SPEC-k' formula or undefined operator in 'manifest.json' is algebraically inconsistent.\n"
+                                        "</stage4_handback_mandate>"
+                                    )
+                                }
+                            if cur_strikes == strike_lim_s4 - 1 and strike_lim_s4 >= 2:
+                                return {
+                                    "additionalContext": (
+                                        f"[STAGE 4 PYTEST FAILURE ({cur_strikes}/{strike_lim_s4} — FINAL LOCAL FIX ATTEMPT BEFORE MANDATORY HANDBACK)]: "
+                                        "Only ONE local 'verify_*.py' repair attempt remains before 'verify_*.py' locks! "
+                                        "Do NOT loosen 'rtol'/'atol' (AST-7) or contract valid caller bounds (AST-8), EXCEPT if your '@st.composite' generator violated an explicit 'manifest.json' constraint or assumption. "
+                                        f"If the counterexample exposes a defect in '{decl_mod_s4}' or an unsolvable/unscaled obligation in 'mapping.json', "
+                                        f"skip editing 'verify_*.py' and create '{cwd / 'AUDIT_FEEDBACK.json'}' right now with accurate root-cause classification."
+                                    )
+                                }
+                            return {
+                                "additionalContext": (
+                                    f"[STAGE 4 PYTEST FAILURE ({cur_strikes}/{strike_lim_s4} — TRIAGE & WHITE-BOX READ UNLOCKED)]: "
+                                    f"Read-only inspection of '{decl_mod_s4}' is now unlocked for root-cause triage, and you may print full 17-digit values via "
+                                    "'./.venv/bin/python -c <expr>' (avoid relying on 8-digit NumPy arrayprint summaries). "
+                                    "If 'verify_*.py' has a test-framing bug, fix it via scoped 'edit' without loosening tolerances or shrinking caller domains; "
+                                    f"if '{decl_mod_s4}' or 'mapping.json' is at fault, you can create '{cwd / 'AUDIT_FEEDBACK.json'}' immediately."
+                                )
+                            }
             if has_pass and not has_fail:
                 # Load `.pipeline_config.json` (falling back to `DEFAULT_CONFIG` when absent).
                 cfg_b = load_pipeline_config(cwd)
@@ -2816,7 +3123,7 @@ def _handle_validate_edit_inner(payload):
                 fsm_b["last_verified_pytest"] = {"verify_hashes": v_hashes, "impl_hashes": im_hashes}
                 save_pipeline_fsm(cwd, fsm_b)
                 if (cwd / FSM_FILE_NAME).is_file() and fsm_b.get("current_stage") == "STAGE_4_VERIFICATION":
-                    update_stage_receipts(cwd, lambda r: (r.__setitem__("stage4_pytest_passed", True), r.__setitem__("stage4_pytest_runs", int(r.get("stage4_pytest_runs", 0) or 0) + 1)))
+                    update_stage_receipts(cwd, lambda r: (r.__setitem__("stage4_pytest_passed", True), r.__setitem__("stage4_pytest_runs", int(r.get("stage4_pytest_runs", 0) or 0) + 1), r.__setitem__("stage4_consecutive_pytest_failures", 0), r.__setitem__("stage4_harness_setup_retries", 0), r.__setitem__("stage4_handback_required", False)))
                     return {
                         "additionalContext": (
                             "<verification_ready>\n"
@@ -2856,6 +3163,33 @@ def _handle_validate_edit_inner(payload):
                         f"then write `{cwd / 'SOURCE_OCR.md'}` via `create`.\n</ocr_staging_ready>"
                     )
                 }
+        elif (re.search(r"\bpython3?\s+-c\b", cmd_str) or _is_safe_readonly_inline_python(cmd_str)) and (cwd / FSM_FILE_NAME).is_file():
+            fsm_py_c = load_pipeline_fsm(cwd)
+            if fsm_py_c.get("current_stage") == "STAGE_3_IMPLEMENTATION":
+                raw_pr_res = payload.get("toolResult") or payload.get("result") or ""
+                pr_out = (
+                    str(raw_pr_res.get("textResultForLlm") or raw_pr_res.get("stdout") or raw_pr_res.get("content") or "")
+                    if isinstance(raw_pr_res, dict)
+                    else str(raw_pr_res)
+                ).strip()
+                if pr_out:
+                    try:
+                        sc_dir_p = cwd / SCRATCH_DIR_NAME
+                        sc_dir_p.mkdir(parents=True, exist_ok=True)
+                        atomic_write_text(sc_dir_p / "last_engineer_probe.txt", pr_out[:600])
+                    except Exception:
+                        pass
+                eng_aid_post = str(payload.get("agentId") or payload.get("agent_id") or "").strip()
+                eng_st_post = load_session_state(eng_aid_post or session_id)
+                used_eng_p = int(eng_st_post.get("engineer_inline_probes") or 0)
+                if used_eng_p >= 6:
+                    return {
+                        "additionalContext": (
+                            f"[INLINE PROBE ({used_eng_p}/10)]: Apply your targeted `edit` to the module once ready, "
+                            "or return `- **Status:** FAILED` with `MAPPING_DEFECT: ...` / `MANIFEST_DEFECT: ...` if an upstream contract is mathematically unsolvable."
+                        )
+                    }
+                return {}
         return {}
 
     if tool_name in ("view", "read"):
@@ -2872,8 +3206,8 @@ def _handle_validate_edit_inner(payload):
         vp_idx_lbl = f"Plate {req_vp.index(vp_res) + 1} of {len(req_vp)} (`{vp_res.name}`)" if vp_res in req_vp else f"`{vp_res.name}`"
         return {
             "additionalContext": (
-                f"<ocr_plate_viewed>\n[OK] {vp_idx_lbl} inspected — transcribe its visible prose, `$$ ... $$` LaTeX equations, "
-                f"tables, figures, and any `<uncertain>` / `<illegible/>` tags into `{dest_md_vp}` via `create` now.{glyph_anc_vp}\n</ocr_plate_viewed>"
+                f"<ocr_plate_viewed>\n"f"[DISK STATE: '{dest_md_vp.name}' = {'EXISTS' if dest_md_vp.is_file() else 'NOT YET CREATED ON DISK — MUST CALL create() TOOL NEXT BEFORE VIEWING NEXT PLATE!'}]\n"f"[OK] {vp_idx_lbl} inspected — transcribe its visible prose, `$$ ... $$` LaTeX equations, "
+                f"tables, figures, and any `<uncertain>` / `<illegible/>` tags into `{dest_md_vp}` via `create(path=\"{dest_md_vp}\", file_text=\"...\")` now (emit the structured `create` tool call directly — NEVER paste Markdown into assistant chat text!).{glyph_anc_vp}\n</ocr_plate_viewed>"
             )
         }
 
@@ -3004,7 +3338,7 @@ def _handle_validate_edit_inner(payload):
             sound_errs, hyg_warns = validate_verification_script_ast(target_path, cwd=cwd)
             if sound_errs:
                 _set_unresolved_validation_error(payload, session_id, f"{target_path.name}: {'; '.join(sound_errs[:2])}")
-                excerpt = _format_numbered_remediation_excerpt(target_path)
+                excerpt = _format_numbered_remediation_excerpt(target_path, error_hints=sound_errs)
                 extra_notes = ("\nAdditional Hygiene Notes:\n" + "\n".join(f"- {w}" for w in hyg_warns)) if hyg_warns else ""
                 return {
                     "additionalContext": (
@@ -3043,7 +3377,7 @@ def _handle_validate_edit_inner(payload):
             hard_py_errs = ep_errs + leak_errs + lex_errs
             if hard_py_errs:
                 _set_unresolved_validation_error(payload, session_id, f"{target_path.name}: {'; '.join(hard_py_errs[:2])}")
-                excerpt = _format_numbered_remediation_excerpt(target_path)
+                excerpt = _format_numbered_remediation_excerpt(target_path, error_hints=hard_py_errs)
                 return {
                     "additionalContext": (
                         f"<validation_error>\n[ERROR] INTERFACE OR GENERALIZATION CONTRACT VIOLATION in {target_path.name}:\n"
@@ -3132,7 +3466,7 @@ def _handle_validate_edit_inner(payload):
                 st_me = load_session_state(session_id)
                 st_me["unresolved_validation_error"] = f"manifest.json: {'; '.join(clipped[:2])}"
                 save_session_state(session_id, st_me)
-                excerpt = _format_numbered_remediation_excerpt(target_path)
+                excerpt = _format_numbered_remediation_excerpt(target_path, error_hints=clipped)
                 return {
                     "additionalContext": (
                         f"<validation_error>\n[ERROR] INCOMPLETE SPECIFICATION MANIFEST in {target_path.name} (kept on disk for scoped edit):\n"
@@ -3183,12 +3517,14 @@ def _handle_validate_edit_inner(payload):
 
         elif target_path.name == "mapping.json":
             # Normalize missing .py suffix on public_interface.target_module automatically (Landing Gate)
+            auto_norm_tm_note = ""
             pub_if_d = json_data.get("public_interface")
             if isinstance(pub_if_d, dict) and isinstance(pub_if_d.get("target_module"), str):
                 tm_raw = pub_if_d["target_module"].strip()
                 if tm_raw and not tm_raw.endswith(".py") and "/" not in tm_raw and ".." not in tm_raw:
                     pub_if_d["target_module"] = f"{tm_raw}.py"
                     target_path.write_text(json.dumps(json_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                    auto_norm_tm_note = f"\n(Note: public_interface.target_module was automatically normalized to '{pub_if_d['target_module']}' on disk — keep it as '{pub_if_d['target_module']}'.)"
             schema_errs = validate_mapping_structure(json_data, cwd)
             if schema_errs:
                 clipped = schema_errs[:10]
@@ -3197,11 +3533,12 @@ def _handle_validate_edit_inner(payload):
                 st_mpe = load_session_state(session_id)
                 st_mpe["unresolved_validation_error"] = f"mapping.json: {'; '.join(clipped[:2])}"
                 save_session_state(session_id, st_mpe)
-                excerpt = _format_numbered_remediation_excerpt(target_path)
+                excerpt = _format_numbered_remediation_excerpt(target_path, error_hints=clipped)
                 return {
                     "additionalContext": (
                         f"<validation_error>\n[ERROR] INCOMPLETE MAPPING DOCUMENT in {target_path.name} (kept on disk for scoped edit):\n"
                         + "\n".join(f"- {e}" for e in clipped)
+                        + auto_norm_tm_note
                         + (f"\n\n{excerpt}" if excerpt else "")
                         + f"\nApply a minimal scoped 'edit(path=\"{target_path}\", old_str=\"...\", new_str=\"...\")' or 'code_patch.py replace-json' to fix the field(s) above.\n</validation_error>"
                     )
@@ -3323,9 +3660,31 @@ def _handle_validate_edit_inner(payload):
                 save_session_state(session_id, state)
 
                 prev_attempts = int(fsm.get("repair_attempts", 0) or 0)
+                prev_hist_len = len(fsm.get("repair_history") or []) if isinstance(fsm.get("repair_history"), list) else 0
                 fsm["repair_attempts"] = prev_attempts + 1
                 rw_stage, rw_deleted, rw_role = apply_audit_rewind_transition(cwd, fsm, json_data)
                 if rw_stage == "STAGE_4_VERIFICATION":
+                    if bool(load_stage_receipts(cwd).get("stage4_handback_required")):
+                        fsm["repair_attempts"] = prev_attempts
+                        fsm["repair_history"] = list(fsm.get("repair_history") or [])[:prev_hist_len]
+                        fsm["pending_rewind"] = None
+                        save_pipeline_fsm(cwd, fsm)
+                        _set_unresolved_validation_error(
+                            payload,
+                            session_id,
+                            "AUDIT_FEEDBACK.json: upstream handback required (TEST_HARNESS_DEFECT disallowed after consecutive pytest failures)",
+                        )
+                        return {
+                            "additionalContext": (
+                                "<validation_error>\n"
+                                "[ERROR] UPSTREAM HANDBACK REQUIRED ('TEST_HARNESS_DEFECT' DISALLOWED AFTER CONSECUTIVE OBLIGATION FAILURES):\n"
+                                "Local edits to 'verify_*.py' are locked, so staying in STAGE_4_VERIFICATION via 'TEST_HARNESS_DEFECT' is prohibited. "
+                                "Update 'AUDIT_FEEDBACK.json' via 'edit' setting 'failure_classification' to 'MAPPING_DEFECT' "
+                                "(if an obligation/tolerance/domain bound in mapping.json is unscaled or ill-conditioned), "
+                                "'IMPLEMENTATION_DEFECT' (if '<target_module>.py' has a numerical/logic bug), or 'MANIFEST_DEFECT'.\n"
+                                "</validation_error>"
+                            )
+                        }
                     # TEST_HARNESS_DEFECT stays in Stage 4 for @Auditor to repair verify_*.py directly without burning an @Engineer repair cycle.
                     fsm["repair_attempts"] = prev_attempts
                     fsm["pending_rewind"] = None
@@ -3725,6 +4084,7 @@ def handle_user_prompt_submitted(payload, user_local_file=None, _steered_root_or
         state["active_agent"] = None
         state["facet_turn_viewed_paths"] = []
         state["facet_turn_handoff_attempts"] = 0
+        state["checkpoint_denial_attempts"] = 0
         state["checkpoint_delivery_pending"] = False
         state["consecutive_stop_blocks"] = 0
         state["last_subagent_failed"] = False
@@ -4063,7 +4423,13 @@ def handle_orchestrator_stop(payload, user_local_file=None):
         fsm = load_pipeline_fsm(cwd)
         cur_stage = fsm.get("current_stage", "")
         has_active_rewind = bool(fsm.get("pending_rewind"))
-        if has_active_rewind or not (orch_sess_state.get("last_subagent_failed") and not reconciled):
+        has_staged_incomplete_ocr = bool(
+            cur_stage == "STAGE_0_IDEATION"
+            and (cwd / ".pipeline_scratch" / "ocr_staging" / "staging_manifest.json").is_file()
+            and not (cwd / "SOURCE_OCR.md").is_file()
+            and orch_blocks_so_far < 2
+        )
+        if has_active_rewind or has_staged_incomplete_ocr or not (orch_sess_state.get("last_subagent_failed") and not reconciled):
             if cur_stage in STAGE_SPECIALIST_ALLOWLIST:
                 orch_sess_state["orch_transient_stop_blocks"] = orch_blocks_so_far + 1
                 save_session_state(orch_sid, orch_sess_state)
@@ -4074,7 +4440,7 @@ def handle_orchestrator_stop(payload, user_local_file=None):
                     "decision": "block",
                     "reason": (
                         f"<subagent_directive>\n[ACTIVE STAGE: {cur_stage}] {steer_prefix}"
-                        f"Invoke 'task(agent_type=\"{next_role}\", name=\"{next_role}\", mode=\"sync\", ...)' immediately to execute {cur_stage}.\n</subagent_directive>"
+                        f"Invoke `task(agent_type=\"{next_role}\", name=\"{next_role}\", description=\"Execute {cur_stage.lower()}\", prompt=\"Execute {cur_stage}\", mode=\"sync\")` immediately.\n</subagent_directive>"
                     ),
                 }
         if cur_stage.startswith("CHECKPOINT_") or cur_stage == "PRE_RUN_HALT":
@@ -4144,6 +4510,9 @@ def handle_facet_prompt(payload, user_local_file=None):
         ).strip()
 
     if raw_prompt.lstrip().startswith("[[PLAN]]") or transformed_prompt.lstrip().startswith("[[PLAN]]"):
+        return {}
+
+    if not raw_prompt.strip() and orig_transformed.strip():
         return {}
 
     if any(marker in orig_transformed for marker in FACET_PROMPT_MARKERS):
@@ -4324,12 +4693,16 @@ def handle_facet_prompt(payload, user_local_file=None):
         f"{recovery_prefix}\n\n<hypervisor_context>\n"
         "[HYPERVISOR DISPATCH GATE — READY TO LAUNCH @Orchestrator]\n"
         f"- Cryptographic seals verified on disk ({seal_list}).\n"
-        "- Step 1: Do NOT call 'view', 'glob', or 'grep' — invoke AT MOST ONE synchronous '@Orchestrator' call immediately using this exact call:\n"
+        "- Step 1: Do NOT call 'view', 'glob', or 'grep' — invoke AT MOST ONE synchronous '@Orchestrator' call immediately (including REQUIRED 'description', 'name', 'agent_type', 'mode', and 'prompt' — omit 'context_tier') using this exact call:\n"
         f"{exact_orch_call}\n"
-        f"- Step 2 (CRITICAL — STOP AFTER 1 `task` CALL & COPY REPORT VERBATIM): Any '/approve' in the user prompt authorized ONLY '{stage_for_brief}'. You may invoke `task` AT MOST ONCE in this entire user turn. As soon as that single `task` call returns its Markdown report, DO NOT call `task`, `view`, or any other tool again — your reply MUST reproduce the returned Markdown report and its closing `> **Stage ...**` (or `> **Complete ...**`) blockquote card VERBATIM in full from first paragraph through the final `>` line (never paraphrase away the `>` card and never emit XML tags).\n"
+        f"- Step 2 (CRITICAL — STOP AFTER 1 `task` CALL & COPY STAGE REPORT VERBATIM): Any '/approve' in the user prompt authorized ONLY '{stage_for_brief}'. You may invoke `task` AT MOST ONCE in this entire user turn. As soon as that single `task` call returns its Markdown report, DO NOT call `task`, `view`, or any other tool again — your reply MUST reproduce the returned Markdown report, preview table/code block, and closing `> **Stage ...**` review card VERBATIM in full from first paragraph through the final `>` line (never shorten to a 1-line summary, never invent 'Complete · Sealed Specification Package' on a Stage 1-4 turn, and never emit XML tags).\n"
         "</hypervisor_context>"
     )
-    return {"modifiedTransformedPrompt": transformed_prompt + hypervisor_block}
+    if session_id and not fsm.get("owner_session_id"):
+        fsm["owner_session_id"] = session_id
+        save_pipeline_fsm(cwd, fsm)
+    clean_tp = re.sub(r"(?m)^\s*(?:@facet\s+)?/approve\s*$", f"Prior stage approved — execute ONLY {stage_for_brief} and pause at the next review gate.", transformed_prompt, flags=re.IGNORECASE)
+    return {"modifiedTransformedPrompt": clean_tp + hypervisor_block}
 
 
 def handle_facet_stop(payload, user_local_file=None):
@@ -4400,13 +4773,16 @@ def handle_facet_stop(payload, user_local_file=None):
             return {"decision": "allow"}
 
         if last_text and "@Facet" not in last_text:
+            slug_s5 = str((fsm.get("last_archived_cycle") or {}).get("concept_slug") or fsm.get("concept_slug") or "verified_module")
             return {
                 "decision": "block",
                 "reason": (
-                    "<hypervisor_directive>\n[NEXT-CYCLE PROMPT REQUIRED]: Archival seals are verified. "
-                    "Emit ZERO tool calls and append ONLY a `### Where to Take This Next` lead-in and ONE fenced ready-to-use prompt "
-                    "('@Facet <next engineering objective>') without repeating text already written.\n"
-                    "</hypervisor_directive>"
+                    "Emit zero tool calls and append ONLY two blank lines followed by:\n\n"
+                    "### Where to Take This Next\n"
+                    f"You can compose `specs/{slug_s5}` inside a downstream specification in a follow-on cycle.\n\n"
+                    "```text\n"
+                    f"@Facet Build a downstream specification importing verified module specs/{slug_s5} and verify coupling invariants.\n"
+                    "```"
                 ),
             }
         return {"decision": "allow"}
@@ -4428,21 +4804,36 @@ def handle_facet_stop(payload, user_local_file=None):
             last_text,
             re.IGNORECASE,
         ))
+        exp_cp_title = CHECKPOINT_STAGE_SPECS.get(cur_stage, ("", "", ""))[0]
+        m_emitted_card = re.search(
+            r"^\s*>\s*\*\*(Stage\s+[1-4]\s+of\s+4[^*\n]*|Verification\s+Escalation[^*\n]*)\*\*",
+            last_text,
+            re.MULTILINE,
+        )
+        wrong_stage_card = bool(m_emitted_card and exp_cp_title and m_emitted_card.group(1).strip() != exp_cp_title)
         missing_approve_cta = (
             "/approve" not in last_text
             or has_gate_leak
+            or wrong_stage_card
             or (cur_stage != "CHECKPOINT_REPAIR_ESCALATION" and not has_framed_stage_card and not has_canonical_cta)
         )
         if premature_archival or missing_approve_cta:
-            cp_card_only = render_checkpoint_briefing_block(cwd, fsm)
+            cp_full = render_checkpoint_briefing_block(cwd, fsm)
+            gate_idx = cp_full.rfind("\n> **")
+            only_gate_card = cp_full[gate_idx + 1:].strip() if gate_idx != -1 else cp_full.strip()
+            has_substantive_report = (
+                not premature_archival
+                and not wrong_stage_card
+                and len(last_text.strip()) >= 350
+                and ("| :---" in last_text or "```python" in last_text or "$$" in last_text)
+            )
+            payload_to_emit = only_gate_card if has_substantive_report else cp_full.strip()
             return {
                 "decision": "block",
                 "reason": (
-                    "<hypervisor_directive>\n"
-                    "Human sign-off has NOT been granted yet for this checkpoint (Stage 5 archival has not run). "
-                    "Emit ZERO tool calls and output ONLY the missing 3-line '>' Gate Card below without repeating paragraphs already shown:\n"
-                    "</hypervisor_directive>\n\n"
-                    f"{cp_card_only}"
+                    "Human /approve has not been granted yet for this checkpoint. Emit zero tool calls and output ONLY "
+                    "two leading blank lines followed by this exact Markdown block verbatim (no XML tags, no extra commentary):\n\n"
+                    f"\n\n{payload_to_emit}"
                 ),
             }
         if state.get("checkpoint_delivery_pending"):
@@ -4530,6 +4921,17 @@ def handle_user_prompt_transformed(payload, user_local_file=None, orchestrator_s
     current_stage = fsm.get("current_stage", "")
 
     if not orchestrator_scoped and state_early.get("is_facet_hypervisor_session"):
+        return {}
+    owner_sid_upt = str(fsm.get("owner_session_id") or "").strip()
+    raw_prompt_early = str(payload.get("prompt", ""))
+    if (
+        not orchestrator_scoped
+        and owner_sid_upt
+        and session_id
+        and session_id != owner_sid_upt
+        and is_near_miss_command(raw_prompt_early) is None
+        and not re.match(r"^\s*@facet\b", raw_prompt_early, flags=re.IGNORECASE)
+    ):
         return {}
 
     raw_prompt = str(payload.get("prompt", ""))
@@ -4806,7 +5208,8 @@ def handle_subagent_stop(payload):
                 artifact_err = (
                     f"Turn ended before modifying existing '{expected_artifact}' (SHA-256 unchanged from pre-stage state) "
                     "or emitting '## Subagent Handshake Receipt'. Apply your minimal targeted 'edit' immediately without "
-                    "repeating prior internal reasoning, then emit '## Subagent Handshake Receipt'."
+                    "repeating prior internal reasoning, then emit '## Subagent Handshake Receipt' "
+                    "(or conclude with '- **Status:** FAILED' and 'MAPPING_DEFECT: ...' / 'MANIFEST_DEFECT: ...' if an upstream contract is mathematically unsolvable)."
                 )
     # RC-3: When `@Scribe` has 0 staged visual plates in `.pipeline_scratch/ocr_staging/` and `SOURCE_OCR.md`
     # does not exist, do NOT pressure `@Scribe` into fabricating `SOURCE_OCR.md` — fail cleanly in 1 pass.
@@ -4998,7 +5401,7 @@ def handle_subagent_stop(payload):
             save_session_state(session_id, state)
             cp_brief = render_checkpoint_briefing_block(cwd, fsm_now)
             # Return pure, tag-free user-facing Markdown directly so neither VS Code's Orchestrator widget nor @Facet can leak XML/bracketed flags.
-            return {"modifiedResponse": cp_brief}
+            return {"modifiedResponse": strip_internal_plane_markers(cp_brief)}
         # Scrub leaked routing headers, XML tags, or misleading `/approve` footers when `@Orchestrator` halts on a non-checkpoint blocker.
         scrubbed_halt = re.sub(r"\n*\*\*Checkpoint Summary:\*\*\s*\n*\[ACTIVE STAGE:[^\n]*\n*(?:Never delegate[^\n]*\n*)?", "\n", cleaned_response)
         scrubbed_halt = re.sub(r"\[ACTIVE STAGE:[^\n]*\n?", "", scrubbed_halt)
@@ -5009,7 +5412,10 @@ def handle_subagent_stop(payload):
             scrubbed_halt,
             flags=re.IGNORECASE,
         ).strip()
-        scrubbed_halt = prelinkify_briefing_workspace_mentions(sanitize_user_briefing_prose(scrubbed_halt), cwd)
+        scrubbed_halt = re.sub(r"(?m)^\s*-\s*\*\*Status:\*\*[^\n]*\n?", "", scrubbed_halt, flags=re.IGNORECASE)
+        scrubbed_halt = strip_internal_plane_markers(
+            prelinkify_briefing_workspace_mentions(sanitize_user_briefing_prose(scrubbed_halt), cwd)
+        ).strip()
         if not scrubbed_halt:
             scrubbed_halt = "Execution paused before reaching a checkpoint because a required input or specification precondition is missing. Provide the missing input or reply `/reset` to start over."
         return {"modifiedResponse": scrubbed_halt.strip()}
@@ -5084,7 +5490,7 @@ def handle_subagent_stop(payload):
             "obligation_id": "OBL-EQUATION-CONSISTENCY",
             "spec_id": "SPEC-1",
             "failure_classification": "MANIFEST_DEFECT",
-            "diagnosis": f"@Engineer Upstream Equation Consistency Escalation: {mf_diag_txt}",
+            "diagnosis": f"Upstream Equation Consistency Escalation: {mf_diag_txt}",
         })
         fb_j_em["failures"] = existing_fails_m
         atomic_write_text(fb_p_em, json.dumps(fb_j_em, indent=2) + "\n")
@@ -5104,10 +5510,8 @@ def handle_subagent_stop(payload):
 
     if is_engineer_mapping_rewind:
         max_rep_eng = int(cfg.get("max_repair_attempts", 3) or 3)
-        cur_rep_eng = int(fsm.get("repair_attempts", 0) or 0)
-        if cur_rep_eng == 0:
-            cur_rep_eng = 1
-            fsm["repair_attempts"] = 1
+        cur_rep_eng = int(fsm.get("repair_attempts", 0) or 0) + 1
+        fsm["repair_attempts"] = cur_rep_eng
         m_diag_match = re.search(r"MAPPING_DEFECT\s*[:\-]?\s*(.+)", cleaned_response, re.IGNORECASE)
         eng_diag_txt = (
             m_diag_match.group(1).strip()[:800]
@@ -5129,11 +5533,29 @@ def handle_subagent_stop(payload):
             "obligation_id": "OBL-INTERFACE",
             "spec_id": "SPEC-1",
             "failure_classification": "MAPPING_DEFECT",
-            "diagnosis": f"@Engineer Contract Solvability Escalation: {eng_diag_txt}",
+            "diagnosis": f"Contract Solvability Escalation: {eng_diag_txt}",
         })
         fb_j_eng["failures"] = existing_fails
         atomic_write_text(fb_p_eng, json.dumps(fb_j_eng, indent=2) + "\n")
         rw_stage_e, _, rw_role_e = apply_audit_rewind_transition(cwd, fsm, fb_j_eng)
+        if cur_rep_eng >= max_rep_eng:
+            fsm["current_stage"] = "CHECKPOINT_REPAIR_ESCALATION"
+            fsm["pending_rewind"] = None
+            save_pipeline_fsm(cwd, fsm)
+            esc_brief_e = render_checkpoint_briefing_block(cwd, fsm)
+            return {
+                "modifiedResponse": cleaned_response
+                + (
+                    f"\n\n<subagent_directive>\n"
+                    f"[ERROR] Checkpoint Escalation: Circuit Breaker Tripped after {max_rep_eng} Failed Attempts\n"
+                    "Active State: [CHECKPOINT_REPAIR_ESCALATION] Awaiting Human Guidance\n\n"
+                    "[MANDATORY DIRECTIVE FOR ORCHESTRATOR - REPAIR ESCALATION]:\n"
+                    f"- Maximum automated repair attempts ({max_rep_eng}) reached without satisfying all obligations.\n"
+                    "- Emit ZERO tool calls, output ONLY '- **Status:** CONDITIONAL_PASS (Paused at CHECKPOINT_REPAIR_ESCALATION; awaiting /approve)', and HALT immediately:\n"
+                    f"{esc_brief_e}\n"
+                    "</subagent_directive>"
+                )
+            }
         save_pipeline_fsm(cwd, fsm)
         directive_eng = (
             f"\n\n<subagent_directive>\n"
@@ -5208,16 +5630,27 @@ def handle_subagent_stop(payload):
                 return {"modifiedResponse": cleaned_response + directive}
             else:
                 fsm["current_stage"] = "CHECKPOINT_REPAIR_ESCALATION"
-                # Write updated `.pipeline_state.json`, sync the Shadow Seal Ledger, and notify Facet Lens.
+                esc_spec_brief = extract_specialist_stage_briefing(cleaned_response)
+                if esc_spec_brief:
+                    fb_p_e = cwd / "AUDIT_FEEDBACK.json"
+                    fb_sha_e = compute_file_sha256(fb_p_e) if fb_p_e.is_file() else ""
+                    _save_stage_briefing_entry(
+                        cwd,
+                        fsm,
+                        "verification",
+                        esc_spec_brief,
+                        artifact_name="AUDIT_FEEDBACK.json",
+                        artifact_sha256=str(fb_sha_e or ""),
+                    )
                 save_pipeline_fsm(cwd, fsm)
                 esc_brief = render_checkpoint_briefing_block(cwd, fsm)
                 directive = (
                     f"\n\n<subagent_directive>\n"
-                    f"[ERROR] Checkpoint Escalation: Circuit Breaker Tripped after {max_rep} Failed Attempts\n"
+                    f"[ERROR] Checkpoint Escalation: Circuit Breaker Tripped after {repair_attempts} Failed Attempts\n"
                     "Active State: [CHECKPOINT_REPAIR_ESCALATION] Awaiting Human Guidance\n\n"
                     "[MANDATORY DIRECTIVE FOR ORCHESTRATOR - REPAIR ESCALATION]:\n"
                     f"- Maximum automated repair attempts ({max_rep}) reached without satisfying all obligations.\n"
-                    "- Emit ZERO tool calls, output ONLY the 3-line '>' Gate Card below verbatim, and HALT immediately:\n"
+                    "- Emit ZERO tool calls, output ONLY '- **Status:** CONDITIONAL_PASS (Paused at CHECKPOINT_REPAIR_ESCALATION; awaiting /approve)' and HALT immediately (@Facet presents the escalation briefing and attempt-history table automatically on return):\n"
                     f"{esc_brief}\n"
                     "</subagent_directive>"
                 )
@@ -5476,12 +5909,20 @@ def handle_subagent_stop(payload):
     is_checkpoint = "[CHECKPOINT:" in transition_banner
 
     if status_val == "COMPACTION_YIELD":
+        exp_exists_cy = bool(expected_artifact and (cwd / expected_artifact).is_file())
+        disk_hdr_cy = (
+            f"[DISK STATE: '{expected_artifact}' = INCOMPLETE DRAFT ON DISK — current_stage remains {current_stage}; MUST re-delegate @{agent_name}, DO NOT advance to next stage!]\n"
+            if exp_exists_cy
+            else f"[DISK STATE: '{expected_artifact or 'deliverable'}' = MISSING ON DISK — current_stage remains {current_stage}; MUST re-delegate @{agent_name}, DO NOT advance to next stage!]\n"
+        )
         directive = (
             f"\n\n<subagent_directive>\n"
+            f"{disk_hdr_cy}"
             f"[SUBAGENT CONTEXT COMPACTION — RE-DELEGATE IMMEDIATELY TO FRESH @{agent_name}]\n"
             f"Active State: {transition_banner}{disk_info}\n"
             f"@{agent_name} hit the output token ceiling inside `<|thought|>`, so its accumulated reasoning history was compacted by ending the subagent turn. "
-            f"Call synchronous `task(agent_type=\"{agent_name}\", ...)` immediately so a fresh @{agent_name} context window finishes persisting '{expected_artifact or 'the stage deliverable'}' from the existing on-disk state.\n"
+            f"Call synchronous `task(agent_type=\"{agent_name}\", name=\"{agent_name}\", description=\"Resume {current_stage.lower()}\", prompt=\"Resume {current_stage}\", mode=\"sync\")` immediately "
+            f"so a fresh @{agent_name} context window finishes persisting '{expected_artifact or 'the stage deliverable'}' from the existing on-disk state.\n"
             "</subagent_directive>"
         )
     elif status_val in ["FAILED", "FAIL"]:

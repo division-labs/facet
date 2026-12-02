@@ -25,7 +25,7 @@
     "postToolUse": [
       {
         "type": "command",
-        "matcher": "view|read|edit|create|str_replace_editor|apply_patch|web_fetch|web_search|bash|powershell|execute",
+        "matcher": "view|read|edit|create|str_replace_editor|apply_patch|web_fetch|web_search|bash|powershell|execute|task",
         "command": "python3 .github/hooks/scripts/pipeline_guards.py --scope workspace validate-edit",
         "timeoutSec": 30
       }

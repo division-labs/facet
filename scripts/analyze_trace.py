@@ -155,7 +155,7 @@ MODALITY_EVAL_SPECS: Dict[str, Dict[str, object]] = {
         "max_web_fetches": 0,
         "max_out_of_scope_reads": 0,
         "scicode_backed": False,
-        "turn_timeout_ms": 3600000,
+        "turn_timeout_ms": 5400000,
         "source_label": TRACKED_EXAMPLE_PDF_REL,
         "prompt": (
             f"@Facet Delve into {TRACKED_EXAMPLE_PDF_REL} and derive, implement, "
@@ -1617,7 +1617,10 @@ def diagnose_session_optimization(
             st_aid = str(st_info.get("aid") or aid)
             st_role = str(st_info.get("role") or role)
             st_line = int(st_info.get("line") or line_no)
-            st_args = st_info.get("args") if isinstance(st_info.get("args"), dict) else {}
+            st_args = dict(st_info.get("args")) if isinstance(st_info.get("args"), dict) else {}
+            telem_path = ((d.get("toolTelemetry") or {}).get("restrictedProperties") or {}).get("path") if isinstance(d.get("toolTelemetry"), dict) else None
+            if tname_c in ("grep", "glob") and not st_args.get("paths") and telem_path:
+                st_args["paths"] = str(telem_path)
             res_str = json.dumps(d.get("result") or {}, ensure_ascii=False)
             was_hook_denied = "Denied by preToolUse hook" in res_str or d.get("success") is False
 
@@ -1740,6 +1743,13 @@ def diagnose_session_optimization(
                 pytest_collection_errors += 1
             if "CONTRACT-EXCEPTION-MISMATCH" in res_str or ("AssertionError" in res_str and "Raises:" in res_str):
                 contract_exception_repairs += 1
+
+        elif et == "hook.start":
+            if str(d.get("hookType") or "") == "postToolUse" and isinstance(d.get("input"), dict):
+                tcid_pt = str(d["input"].get("toolCallId") or "")
+                pt_args = d["input"].get("toolArgs")
+                if tcid_pt and tcid_pt in open_tools and isinstance(pt_args, dict):
+                    open_tools[tcid_pt]["args"] = pt_args
 
         elif et == "hook.end":
             ht_end = str(d.get("hookType") or "")
@@ -2107,6 +2117,26 @@ def audit_and_collate_session(
         parsed_events.append(ev)
 
     wire_inference_calls, wire_aux_calls, wire_by_api_id = _load_optional_wire_index(events_path, eff_wire)
+    compaction_wire_seqs: set[int] = set()
+    for ev_c in parsed_events:
+        if str(ev_c.get("type") or "") == "session.compaction_complete":
+            d_c = ev_c.get("data") if isinstance(ev_c.get("data"), dict) else {}
+            sum_txt = str(d_c.get("summaryContent") or "").strip()
+            if not sum_txt:
+                continue
+            sum_prefix = sum_txt[:120]
+            for w_cand in wire_inference_calls:
+                w_s = int(w_cand.get("wire_seq") or -1)  # type: ignore[arg-type]
+                if w_s in compaction_wire_seqs:
+                    continue
+                w_res_c = w_cand.get("response") if isinstance(w_cand.get("response"), dict) else {}
+                _, w_out_c = _extract_wire_reasoning_and_output(w_res_c)
+                if w_out_c.strip() and (w_out_c.strip() == sum_txt or w_out_c.strip().startswith(sum_prefix)):
+                    compaction_wire_seqs.add(w_s)
+                    break
+    assistant_wire_calls = [
+        w for w in wire_inference_calls if int(w.get("wire_seq") or -1) not in compaction_wire_seqs  # type: ignore[arg-type]
+    ]
 
     agent_registry: Dict[str, Dict[str, object]] = {}
     root_selected_role = "Facet"
@@ -2282,7 +2312,7 @@ def audit_and_collate_session(
     agent_content_checks: List[Dict[str, object]] = []
     skill_content_checks: List[Dict[str, object]] = []
     wire_match_checks: List[Dict[str, object]] = []
-    matched_wire_seqs: set[int] = set()
+    matched_wire_seqs: set[int] = set(compaction_wire_seqs)
     stage_records: List[Dict[str, object]] = []
     seen_system_prompts_by_role: Dict[str, str] = {}
     assistant_turn_counter = 0
@@ -2442,8 +2472,8 @@ def audit_and_collate_session(
                 if wire_inference_calls:
                     if api_id and api_id in wire_by_api_id:
                         wire_rec = wire_by_api_id[api_id]
-                    elif assistant_turn_counter <= len(wire_inference_calls):
-                        wire_rec = wire_inference_calls[assistant_turn_counter - 1]
+                    elif assistant_turn_counter <= len(assistant_wire_calls):
+                        wire_rec = assistant_wire_calls[assistant_turn_counter - 1]
                 if wire_rec is not None:
                     w_seq = int(wire_rec["wire_seq"])  # type: ignore[arg-type]
                     matched_wire_seqs.add(w_seq)

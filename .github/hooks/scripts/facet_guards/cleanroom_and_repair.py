@@ -440,8 +440,10 @@ def apply_audit_rewind_transition(
             or f_obj.get("message")
             or ""
         ).strip()
-        if dg and dg[:220] not in diag_bits and dg not in top_diag_rw:
-            diag_bits.append(dg[:220])
+        dg_clean = re.sub(r"\s+", " ", dg).strip()
+        dg_trunc = (dg_clean[:220].rsplit(" ", 1)[0] + "...") if len(dg_clean) > 220 else dg_clean
+        if dg_trunc and dg_trunc not in diag_bits and dg_clean not in top_diag_rw:
+            diag_bits.append(dg_trunc)
         ce = str(
             f_obj.get("minimal_counterexample")
             or f_obj.get("counterexample")
@@ -601,7 +603,7 @@ def apply_audit_rewind_transition(
             "classifications": classes or ["IMPLEMENTATION_DEFECT"],
             "obligation_ids": obl_ids,
             "counterexamples": counterexamples,
-            "diagnosis": "; ".join(diag_bits)[:360],
+            "diagnosis": re.sub(r"\s+", " ", "; ".join(diag_bits).strip())[:360].rsplit(" ", 1)[0] + "..." if len("; ".join(diag_bits).strip()) > 360 else "; ".join(diag_bits).strip(),
             "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }
     )
@@ -648,6 +650,11 @@ def apply_audit_rewind_transition(
     def _reset_s4_receipts(rec: dict[str, object]) -> None:
         rec["stage4_pytest_passed"] = False
         rec["stage4_pytest_failed"] = False
+        if rewind_target != "STAGE_4_VERIFICATION":
+            rec["stage4_consecutive_pytest_failures"] = 0
+            rec["stage4_harness_setup_retries"] = 0
+            rec["stage4_handback_required"] = False
+            rec["stage4_last_strike_sig"] = ""
 
     update_stage_receipts(Path(cwd), _reset_s4_receipts)
     return (rewind_target, [], specialist_role)
@@ -868,8 +875,10 @@ def verify_expected_subagent_artifact(agent_name, current_stage, status_val, cle
                 return (
                     "SOURCE_OCR.md",
                     f"Incomplete multi-plate Stage 0V OCR: {len(comp_stop_p)}/{len(req_stop_p)} staged plates transcribed "
-                    f"(missing isolated plate files for: {miss_names}). Call ONLY 'view(path=\"{nxt_stop_p}\")' for Plate {nxt_stop_num} of {len(req_stop_p)} "
-                    f"(1 plate at a time) and write '{nxt_stop_md}' via 'create'.",
+                    f"(missing isolated plate files for: {miss_names}). NOTE: Writing Markdown in assistant chat text does NOT save a file on disk — "
+                    f"'{nxt_stop_md}' STILL DOES NOT EXIST (0 bytes)! If you already inspected '{nxt_stop_p.name}' via 'view', "
+                    f"invoke 'create(path=\"{nxt_stop_md}\", file_text=\"...\")' IMMEDIATELY now; otherwise call 'view(path=\"{nxt_stop_p}\")' "
+                    f"for Plate {nxt_stop_num} of {len(req_stop_p)} and then write '{nxt_stop_md}' via 'create'.",
                 )
             return ("SOURCE_OCR.md", f"Expected OCR transcript 'SOURCE_OCR.md' does not exist at '{ocr_path}'.")
         if req_stop_p and (not ocr_path.is_file() or ocr_path.stat().st_size == 0):
@@ -898,6 +907,7 @@ def verify_expected_subagent_artifact(agent_name, current_stage, status_val, cle
         if (
             status_val == "CONDITIONAL_PASS"
             and awaiting_target_missing
+            and not (cwd / "SOURCE_OCR.md").is_file()
             and claimed_art not in ("RESEARCH.md", "manifest.json")
             and any(k in cleaned_response.lower() for k in ["scribe", "source_ocr", "ocr", "visual", "pdf", "img", "figure"])
         ):

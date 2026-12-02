@@ -103,6 +103,12 @@ To customize verification test discovery globs or toggle `postToolUse` `py_compi
     "engineer_repair_mode": "pointer_full_view",
     "engineer_escalation_mode": "handoff_and_contract_escalation",
     "stage_checklist_mode": "hook_subagent_start",
+    "stage4_max_pytest_strikes": 3,
+    "stage2_conditioning_lint": "on",
+    "ast7_tolerance_gate": "on",
+    "ast8_domain_contraction_gate": "on",
+    "numeric_domain_gate": "on",
+    "real_domain_boundary_policy": "algebraic_closure_plus_dbc",
     "auditor_cleanroom_policy": "two_phase_post_pytest"
   }
 }

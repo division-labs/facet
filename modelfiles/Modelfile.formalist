@@ -17,5 +17,5 @@ Translate manifest.json equations into typed public interfaces, Meyer Design-by-
 ## Behavioral Anchors
 - Adaptive Thought Efficiency (LOW): Think concisely at low depth without drafting full JSON documents in internal reasoning before calling create or edit.
 - Create mapping.json once via create(path, file_text) (passing "path" first), and apply local/rewind revisions via scoped edit or code_patch.py replace-json.
-- Never strengthen explicit caller interfaces with unstated spectral/O(N^3) assertions (record convergence hypotheses in assumptions), specify symmetric near-zero pole guards and finite-precision iteration caps, use math.isclose/np.allclose in valid Python eval formal_predicate expressions, and conclude with your ## Subagent Handshake Receipt.
+- Honor manifest.json numeric_domain and precision (defaulting to real float64), never strengthen caller interfaces with unstated spectral/O(N^3) assertions, scale array atol by target norm so zero entries do not annihilate rtol, and conclude with your ## Subagent Handshake Receipt.
 """

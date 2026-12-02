@@ -19,9 +19,9 @@ This document provides a technical specification for all structured JSON schemas
 | `source_reference` | object | Yes | Canonical literature source with authors, title, year, and `doi_or_url` (or `"prompt://user_request"` in closed-book runs). |
 | `target_interface` | object | Optional | Caller-mandated `target_module`, `entrypoints` (exact signatures & variadic `*args`/`**kwargs`), and `allowed_imports`. |
 | `formal_specifications` | array | Yes | List of polymorphic formal specifications (`SPEC-k`). |
-| `variables` | array | Yes | Domain variables with `symbol`, `domain`, `description`, and optional `dimensions`, `role` (`"input" \| "parameter" \| "output" \| "internal"`), and SI/dimensional `unit` tags. |
-| `constraints` | array | Yes | Preconditions, domain bounds, and conservation laws. |
-| `verification_contract` | object | Yes | Equivalence mode, precision, tolerances (`rtol`, `atol`), and invariant properties. |
+| `variables` | array | Yes | Domain variables with `symbol`, `domain` (enforced internally consistent against `verification_contract.numeric_domain`), `description`, and optional `dimensions`, `role` (`"input" \| "parameter" \| "output" \| "internal"`), and SI/dimensional `unit` tags. |
+| `constraints` | array | Yes | Preconditions, domain bounds (including $D_{\mathbb{R}} \to \mathbb{R}$ real-subdomain restrictions under `real_domain_boundary_policy`), and conservation laws. |
+| `verification_contract` | object | Yes | Equivalence mode, 5-mode `numeric_domain` (`"real"` default, `"real_via_complex"`, `"real_to_complex"`, `"complex_to_real"`, `"complex"`), `precision` (`"float64"`, `"float32"`, `"float16"`, `"bfloat16"`, `"exact"`), tolerances (`rtol`, `atol`), and invariant properties. |
 | `ambiguities` | array | Required when `SOURCE_OCR.md` has uncertainty tags | Explicit ledger of notation ambiguities and `<uncertain>` / `<illegible/>` OCR findings. |
 
 ### Polymorphic Specification Object (`formal_specifications`)
@@ -56,14 +56,14 @@ This document provides a technical specification for all structured JSON schemas
 | `concept_name` | string | Yes | Must match the `concept_name` from `manifest.json`. |
 | `manifest_ref` | string | Yes | Reference to source manifest (`"manifest.json"`). |
 | `public_interface` | object | Yes | Module name and entrypoint signatures (supporting variadic `*args`/`**kwargs` via `kind: "var_positional" \| "var_keyword"`) for cleanroom auditing. |
-| `type_mappings` | array | Yes | Discrete computational type mappings (and optional physical `unit` tags verified against `manifest.json`) for continuous variables. |
+| `type_mappings` | array | Yes | Discrete computational type mappings (accepting single or comma-grouped `"a, b"` symbols, array/sequence-scoped `ArrayLike` coercion, and optional physical `unit` tags verified against `manifest.json`) for continuous variables. |
 | `operation_mappings` | array | Yes | Vectorized / algorithmic code constructs for theoretical operations. |
-| `precondition_assertions` | array | Yes | Executable domain assertion strings placed at function entries. |
+| `precondition_assertions` | array | Yes | Executable $O(1)$/$O(N)$ domain assertion strings (including `if cond else True` implication guards) placed at function entries. |
 | `verification_obligations` | array | Yes | 4-predicate verification obligations (`OBL-j`) mapped from `SPEC-k`. |
 | `anchor_test_cases` | array | Optional | Pinned test vectors for fast Stage 3 implementer smoke tests. |
 | `algorithm_pseudocode` | array | Optional | Step-by-step computational pseudocode instructions. |
-| `assumptions` | array | Optional | Conditioning, truncation, or domain boundary trade-offs. |
-| `suggested_packages` | array | Optional | Suggested runtime/scientific packages for `@Engineer` to pin in `requirements.txt`. |
+| `assumptions` | array | Optional | Conditioning, truncation, or higher-order convergence hypotheses. |
+| `suggested_packages` | array | Optional | Suggested runtime/scientific packages (array or comma-separated string) for `@Engineer` to pin in `requirements.txt`. |
 | `upstream_modules` | array | Optional | Seal-verified `specs/<spec_slug>/` Python modules verified against `PROVENANCE.json`, injected into Cleanroom `PYTHONPATH` during Stages 3–4, and sealed with an automatic `specs/<slug>/conftest.py` path bridge at Stage 5 for standalone `pytest` runs. |
 
 ### Public Interface Object (`public_interface`)
@@ -175,12 +175,18 @@ This document provides a technical specification for all structured JSON schemas
     "engineer_hydration_mode": "unified_build_sheet",
     "engineer_repair_mode": "pointer_full_view",
     "engineer_escalation_mode": "handoff_and_contract_escalation",
-    "stage_checklist_mode": "hook_subagent_start"
+    "stage_checklist_mode": "hook_subagent_start",
+    "stage4_max_pytest_strikes": 3,
+    "stage2_conditioning_lint": "on",
+    "ast7_tolerance_gate": "on",
+    "ast8_domain_contraction_gate": "on",
+    "numeric_domain_gate": "on",
+    "real_domain_boundary_policy": "algebraic_closure_plus_dbc"
   }
 }
 ```
 
-`allow_web_research: false` enables closed-book execution (deterministically blocking both `web_fetch` and `web_search` and entering `STAGE_1_SPECIFICATION` directly when no visual/PDF inputs require Stage 0V). `enable_local_spec_critic` defaults to `"s1_only"` (running a 1-pass `@Auditor` executable toy-vector sanity audit in `STAGE_1_CRITIC` on source-backed multi-specification manifests before Checkpoint 1 seals; `"system1_s1_s2"`, `"off"`, `"s2_only"`, and `"s1_and_s2"` are also supported). `experiments.context_hydration` defaults to `"s2_s3_selective_hydration"` (hydrating `manifest.json` into `@Formalist`, the deduplicated Cleanroom `engineering_build_sheet` via `engineer_hydration_mode = "unified_build_sheet"` into `@Engineer`, and `manifest.json` + `mapping.json` + `<hydrated_public_surface>` AST signature stubs into `@Auditor`), `experiments.engineer_repair_mode` defaults to `"pointer_full_view"` (AST `[Lstart..Lend]` symbol pointers + `<20 KB` `view_range` chunk slices preserving sibling visibility), `experiments.engineer_escalation_mode` defaults to `"handoff_and_contract_escalation"` (immediate 1st-truncation fresh-window compaction with `<prior_attempt_diagnosis>` plus bidirectional `MANIFEST_DEFECT` Stage 1 and `MAPPING_DEFECT` Stage 2 escalations), `experiments.stage_checklist_mode` defaults to `"hook_subagent_start"` (injecting zero-tool-call AST/JSON-grounded `<stage_checklist>` blocks at `subagentStart` across `@Orchestrator`, `@Engineer`, and Stage 4 `@Auditor`), and `experiments.auditor_cleanroom_policy` defaults to `"two_phase_post_pytest"`. `upstream_seals` is an optional array of workspace-relative `PROVENANCE.json` paths that `@Facet` must view and `hypervisor-guard` must verify before `@Orchestrator` starts.
+`allow_web_research: false` enables closed-book execution (deterministically blocking both `web_fetch` and `web_search` and entering `STAGE_1_SPECIFICATION` directly when no visual/PDF inputs require Stage 0V). `enable_local_spec_critic` defaults to `"s1_only"` (running a 1-pass `@Auditor` executable toy-vector sanity audit with a `3/3` inline calculator budget in `STAGE_1_CRITIC` on source-backed multi-specification manifests before Checkpoint 1 seals; `"system1_s1_s2"`, `"off"`, `"s2_only"`, and `"s1_and_s2"` are also supported). `experiments.context_hydration` defaults to `"s2_s3_selective_hydration"` (hydrating `manifest.json` into `@Formalist`, the deduplicated Cleanroom `engineering_build_sheet` via `engineer_hydration_mode = "unified_build_sheet"` into `@Engineer`, and `manifest.json` + `mapping.json` + `<hydrated_public_surface>` AST signature stubs into `@Auditor`, with contracts and feedback ledgers delivered purely via `subagentStart` without mutating `@Orchestrator` `task` prompts), `experiments.engineer_repair_mode` defaults to `"pointer_full_view"` (AST `[Lstart..Lend]` symbol pointers + `<20 KB` `view_range` chunk slices preserving sibling visibility), `experiments.engineer_escalation_mode` defaults to `"handoff_and_contract_escalation"` (immediate 1st-truncation fresh-window compaction with `<prior_attempt_diagnosis>` + empirical probe carryover plus bidirectional `MANIFEST_DEFECT` Stage 1 and `MAPPING_DEFECT` Stage 2 escalations), `experiments.stage_checklist_mode` defaults to `"hook_subagent_start"` (injecting zero-tool-call AST/JSON-grounded `<stage_checklist>` blocks at `subagentStart` across `@Orchestrator`, `@Engineer`, and Stage 4 `@Auditor`), `experiments.stage4_max_pytest_strikes` defaults to `3` (progressive `1/3 -> 2/3 -> 3/3` Stage 4 obligation-failure guidance with Strike `2+` `<solvability_triage_guard>` before locking `verify_*.py` and mandating upstream `AUDIT_FEEDBACK.json`, plus `<= 2` free syntax/Hypothesis setup retries), `experiments.stage2_conditioning_lint`, `experiments.ast7_tolerance_gate`, `experiments.ast8_domain_contraction_gate`, and `experiments.numeric_domain_gate` default to `"on"` (enforcing precision-indexed `<100`-ULP / zero-target `rtol` annihilation conditioning, `>10x` tolerance non-erosion while allowing norm-scaled `atol` on coupled array outputs, `>100x` Hypothesis domain non-contraction, `AST-4f` controlled randomness, and the 5-mode `(input -> internal -> output)` `numeric_domain` contract across `"real"` [default], `"real_via_complex"`, `"real_to_complex"`, `"complex_to_real"`, and `"complex"` alongside end-to-end specified `precision` propagation), `experiments.real_domain_boundary_policy` defaults to `"algebraic_closure_plus_dbc"` (guiding Stage 1 to restrict partial real operations to $D_{\mathbb{R}} \to \mathbb{R}$ in `constraints` or select `"real_to_complex"` when unrestricted real inputs map into $\mathbb{C}$, paired with Stage 2 Design-by-Contract `ValueError` boundary preconditions; `"dbc_cost_rule"` is also available), and `experiments.auditor_cleanroom_policy` defaults to `"two_phase_post_pytest"`. `upstream_seals` is an optional array of workspace-relative `PROVENANCE.json` paths that `@Facet` must view and `hypervisor-guard` must verify before `@Orchestrator` starts.
 
 ### Pipeline State, Tamper-Evident Seals, and Hook-State Lifecycle Snapshot
 

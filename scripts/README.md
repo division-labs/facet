@@ -33,7 +33,7 @@ The `scripts/` directory provides Facet's release-verification spine, 1:1 runtim
    - Verifies the lossless multi-stage `edit` auto-snapper (`CRLF`/whitespace, uniform indentation shift, raw-docstring promotion, `ruff format` fragment pre-normalization, and AST symbol spans), `<on_disk_symbol_excerpt>` failure recovery, `StageWorkingSet` file-granular scope confinement (including read-only `bash` parity), `StageEvidenceReceipts`, all five lossless `@Engineer` hydration compilers, `extract_ast_fault_cone_slice`, 1st-truncation `COMPACTION_YIELD` (`<prior_attempt_diagnosis>`), exact `type_mappings[*].symbol` foreign-key coverage + `<0.4 s` synthesized-stub `mypy` composition checking, `@Engineer` `3/3` smoke-probe caps, and `@Engineer` `MANIFEST_DEFECT` + `MAPPING_DEFECT` upstream rewinds.
 4. **Pathway 4 — Multi-Axis Pipeline Trajectories & Hook CLI (`--pathway trajectories`):**
    - Executes an orthogonal spanning matrix of complete `S0V + S0 -> S5` lifecycles plus `--fuzz-trajectories <N>` seeded random trajectories (`--seed <int>`) across governance modes (`strict-4-gate`, `streamlined-2-gate`, `autonomous-batch`), entry modalities, editing tools (`edit` vs. `code_patch.py`), and target-aware Reflexion rewinds (`IMPLEMENTATION_DEFECT`, `MAPPING_DEFECT`, `MANIFEST_DEFECT`).
-   - Exercises all 22 [`pipeline_guards.py`](../.github/hooks/scripts/pipeline_guards.py) CLI actions, dual-scope deduplication, striped state locking, full-stack wire simulation, streaming non-duplication, two-plane UX checks, and the [`pytest_facet_stochastic.py`](../.github/hooks/scripts/pytest_facet_stochastic.py) Hypothesis plugin subprocess.
+   - Exercises all 20 [`pipeline_guards.py`](../.github/hooks/scripts/pipeline_guards.py) CLI actions, dual-scope deduplication, striped state locking, full-stack wire simulation, streaming non-duplication, two-plane UX checks, and the [`pytest_facet_stochastic.py`](../.github/hooks/scripts/pytest_facet_stochastic.py) Hypothesis plugin subprocess.
 5. **Pathway 5 — Live Local Ollama & 1:1 `copilot-runtime` E2E Integration (`--pathway live`):**
    - Runs live local `gemma4:e4b`, `gemma4:26b-a4b-it-q8_0`, and `embeddinggemma-2` probes alongside full 1:1 `copilot-runtime` + wire-tap end-to-end pipeline runs across any selected `--live-modality` (`image`, `pdf`, `spec_bundle`, `web_ideation`, `closed_book_text`, `both`, or `all`), certifying `PROVENANCE.json` composite seals, 500-draw Cleanroom `pytest`, two-plane UX cleanliness, and `100%` 1:1 event/wire ledger parity.
 
@@ -70,6 +70,7 @@ FACET_SAVE_AUDIT_BUNDLE_DIR=logs/context_audits/suite_5modalities \
 | `--allow-web-research` | `auto` | Override `allow_web_research` in Pathway 5 (`auto` uses the modality preset default). |
 | `FACET_SAVE_AUDIT_BUNDLE_DIR` | *(unset)* | Optional directory where Pathway 5 persists raw `events.jsonl`, `wire_capture.jsonl`, and the 1:1 audit bundle. |
 | `FACET_SINGLE_MODALITY_DIR=1` | *(unset)* | Write a single-modality Pathway 5 bundle directly into `FACET_SAVE_AUDIT_BUNDLE_DIR` instead of `<dir>/<modality>/`. |
+| `FACET_EXPERIMENTS_JSON` | *(unset)* | Optional JSON object overriding `.pipeline_config.json` `experiments` keys during Pathway 5 A/B probes. |
 
 ---
 
@@ -80,7 +81,7 @@ FACET_SAVE_AUDIT_BUNDLE_DIR=logs/context_audits/suite_5modalities \
 ### Core Capabilities
 
 1. **Strict 1:1 Event & Wire Completeness Accounting (`audit_and_collate_session`):**
-   - Verifies that `100%` of lines in `events.jsonl` belong to `KNOWN_EVENT_TYPES` with `0` unaccounted lines, `100%` paired `hook.start`/`hook.end` and `tool.execution_start`/`tool.execution_complete` spans, `1:1` inference-call parity against `wire_capture.jsonl` socket records, and byte-exact `.agent.md`, `SKILL.md`, and `copilot-instructions.md` disk parity.
+   - Verifies that `100%` of lines in `events.jsonl` belong to `KNOWN_EVENT_TYPES` with `0` unaccounted lines, `100%` paired `hook.start`/`hook.end` and `tool.execution_start`/`tool.execution_complete` spans, `1:1` inference-call parity against `wire_capture.jsonl` socket records (including async `session.compaction_complete` summarization calls), and byte-exact `.agent.md`, `SKILL.md`, and `copilot-instructions.md` disk parity.
    - Emits a browsable audit bundle (`00_MASTER_AUDIT.md`, `ledger.json`, and per-stage `stages/01_...md` packets separating the User-Facing Chat Plane from full verbatim internal prompts, `<|thought|>` reasoning, hook injections, and base64-scrubbed tool payloads).
 2. **Six-Bucket Agent-Cognition & Efficiency Forensics (`--diagnose`):**
    - **Bucket 1 — Reasoning & Throughput (`1_reasoning_bloat`):** Total `<|thought|>` chars vs. content chars, input/output tokens, `mean_output_tokens_per_sec` (computed over `eval_duration`), `pre_tool_prose_script_turns` (subagent turns emitting fenced Python/JSON code in prose prior to any `create`/`edit` tool call), and slow turns `> 30 s` (separating active GPU compute from OS idle-sleep gaps via `sleep_confounded_turns`).
@@ -168,13 +169,3 @@ Installs Facet's agents, skills, ambient instructions, Modelfiles, and `--scope 
 ./.venv/bin/python scripts/install_user_level.py
 ```
 
-### [`sync_github_project.py`](./sync_github_project.py) — Idempotent GitHub Milestones, Issues & Project v2 Sync
-Synchronizes [`ROADMAP.md`](../ROADMAP.md) deliverables and active empirical pipeline hardening items into GitHub Labels, Milestones, Issues, and a linked GitHub Project v2 board (`Facet Roadmap & Pipeline Tracker`) via the official `gh` CLI (`gh auth login --web -h github.com -p https -s repo,project`, or `GITHUB_TOKEN` in CI):
-
-```bash
-# Preview the declarative Labels, Milestones, Project v2, and Seeded Issues plan offline
-./.venv/bin/python scripts/sync_github_project.py --dry-run
-
-# Create or update Labels, Milestones, Project v2 custom fields, and Issues idempotently
-./.venv/bin/python scripts/sync_github_project.py --apply
-```

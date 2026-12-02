@@ -21,13 +21,21 @@ import re
 import subprocess
 
 from .constants_and_context import (
+    DEFAULT_CONFIG,
     DEFAULT_FSM,
     FSM_FILE_NAME,
     HOOKS_REPO_ROOT,
+    NUMERIC_DOMAIN_MODES,
+    PRECISION_MODES,
     _TRIVIAL_MATH_BASE_SCALARS,
     _VALID_EQUIVALENCE_MODES,
     _VALID_PREDICATE_TYPES,
     compute_file_sha256,
+    normalize_numeric_domain_mode,
+    normalize_precision_mode,
+    resolve_manifest_numeric_domain,
+    resolve_manifest_precision,
+    resolve_numeric_dtype_pair,
 )
 from .state_locks_and_seals import (
     append_run_telemetry_event,
@@ -448,6 +456,47 @@ def run_systemone_stage3_leakage_screen(
 # Validates Stage 1 manifests, unified `SPEC-k` obligation coverage, caller signatures, and SI dimensional unit consistency.
 # ============================================================================
 
+
+import keyword as _kw_mod
+import sys as _sys_mod
+
+_SHADOWED_PACKAGE_STEMS = frozenset({
+    "numpy", "scipy", "sympy", "pytest", "hypothesis", "mpmath", "matplotlib",
+    "pandas", "torch", "sklearn", "jax", "numba", "cv2", "pil", "networkx",
+    "conftest", "setup", "site", "test", "tests",
+    "math", "cmath", "random", "statistics", "fractions", "decimal", "numbers",
+    "itertools", "functools", "operator", "collections", "typing", "dataclasses",
+    "pathlib", "json", "re", "os", "sys", "time", "io", "abc", "copy", "enum",
+    "ast", "inspect", "unittest", "logging", "hashlib", "hmac", "secrets",
+    "struct", "array", "bisect", "heapq", "string", "types", "warnings",
+})
+
+
+def validate_non_shadowing_target_module(raw_mod: str, slug_hint: str | None = None) -> str | None:
+    """Validate that `target_module` is a single valid Python identifier not shadowing stdlib or core packages."""
+    s = str(raw_mod or "").strip()
+    if not s:
+        return None
+    if ".." in s or "/" in s or "\\" in s:
+        return f"Invalid 'target_module' ({raw_mod!r}): path traversal or directory separators are prohibited."
+    stem = s[:-3] if s.endswith(".py") else s
+    sug = f"{slug_hint}.py" if (slug_hint and slug_hint.isidentifier() and slug_hint.lower() not in _SHADOWED_PACKAGE_STEMS) else "solver_module.py"
+    if "." in stem or not stem.isidentifier() or _kw_mod.iskeyword(stem):
+        return (
+            f"Invalid 'target_module' ({raw_mod!r}): module stem '{stem}' is not a valid standalone Python identifier "
+            f"(dotted package paths like 'numpy.linalg.py' cannot be imported from the workspace root). "
+            f"Declare a workspace-local module filename such as '{sug}' and import external libraries inside the module body."
+        )
+    stdlib_set = set(getattr(_sys_mod, "stdlib_module_names", ())) | set(_sys_mod.builtin_module_names)
+    if stem in stdlib_set or stem.lower() in _SHADOWED_PACKAGE_STEMS:
+        return (
+            f"Shadowing 'target_module' ({raw_mod!r}): module stem '{stem}' shadows Python standard-library or installed package '{stem}', "
+            f"which causes 'from {stem} import ...' in Stage 4 to import site-packages instead of your workspace module! "
+            f"Declare a distinct workspace-local module filename such as '{sug}'."
+        )
+    return None
+
+
 def validate_manifest_structure(data, cwd=None):
     """Validate ``manifest.json`` against Specification Manifest invariants.
 
@@ -554,6 +603,81 @@ def validate_manifest_structure(data, cwd=None):
                 errors.append(
                     "Epistemic Provenance Violation: SOURCE_OCR.md contains <uncertain> or <illegible/> tag(s), "
                     "so at least one affected specification entry must set 'epistemic_status': 'assumption'."
+                )
+
+    t_if_man = data.get("target_interface")
+    if isinstance(t_if_man, dict) and t_if_man.get("target_module"):
+        slug_h_man = re.sub(r"[^a-z0-9]+", "_", str(data.get("concept_name") or "").lower()).strip("_") or "solver_module"
+        tm_err_man = validate_non_shadowing_target_module(str(t_if_man.get("target_module")), slug_h_man)
+        if tm_err_man:
+            errors.append(tm_err_man)
+
+    cfg_s1_cond = load_pipeline_config(cwd) if cwd is not None else DEFAULT_CONFIG
+    vc_s1_nd = data.get("verification_contract")
+    if isinstance(vc_s1_nd, dict):
+        if vc_s1_nd.get("numeric_domain") is not None:
+            raw_nd_s1 = vc_s1_nd.get("numeric_domain")
+            if normalize_numeric_domain_mode(raw_nd_s1) is None:
+                errors.append(
+                    f"Invalid verification_contract.numeric_domain ({raw_nd_s1!r}): must be one of {list(NUMERIC_DOMAIN_MODES)} "
+                    "(default 'real' for R -> R -> R; 'real_via_complex' for R -> C -> R; 'real_to_complex' for R -> C -> C; "
+                    "'complex_to_real' for C -> C -> R; 'complex' for C -> C -> C)."
+                )
+        raw_prec_s1 = vc_s1_nd.get("precision")
+        if raw_prec_s1 is not None and normalize_precision_mode(raw_prec_s1) is None:
+            errors.append(
+                f"Invalid verification_contract.precision ({raw_prec_s1!r}): must be one of {list(PRECISION_MODES)} "
+                "(default 'float64' when unspecified; honor 'float32', 'float16', 'int64', 'int32', or 'arbitrary' when specified — put numeric tolerances in 'rtol' and 'atol')."
+            )
+        if str((cfg_s1_cond.get("experiments") or {}).get("numeric_domain_gate", "on")) != "off":
+            eff_nd_s1 = resolve_manifest_numeric_domain(data)
+            if eff_nd_s1 == "real" and isinstance(data.get("variables"), list):
+                cx_syms_in: list[str] = []
+                cx_syms_out: list[str] = []
+                cx_syms_int: list[str] = []
+                for v_nd in data["variables"]:
+                    if not isinstance(v_nd, dict):
+                        continue
+                    v_dom_s = str(v_nd.get("domain") or "").strip()
+                    if re.search(r"\bcomplex(?:64|128)?\b|\\mathbb\s*\{\s*C\s*\}|^\s*C(?:\^|\b)", v_dom_s, re.IGNORECASE):
+                        v_sym_s = str(v_nd.get("symbol") or "?").strip()
+                        v_role_s = str(v_nd.get("role") or "").strip().lower()
+                        if v_role_s in ("input", "parameter"):
+                            cx_syms_in.append(v_sym_s)
+                        elif v_role_s == "output":
+                            cx_syms_out.append(v_sym_s)
+                        else:
+                            cx_syms_int.append(v_sym_s)
+                all_cx_syms = cx_syms_in + cx_syms_out + cx_syms_int
+                if all_cx_syms:
+                    if cx_syms_in and cx_syms_out:
+                        sug_nd = "complex"
+                    elif cx_syms_in:
+                        sug_nd = "complex_to_real"
+                    elif cx_syms_out:
+                        sug_nd = "real_to_complex"
+                    else:
+                        sug_nd = "real_via_complex"
+                    errors.append(
+                        "Numeric Domain Contradiction: verification_contract.numeric_domain is 'real' "
+                        "(pure R -> R -> R, which prohibits complex types, '1j', and 'np.complex*' in Stages 2-3), "
+                        f"yet manifest.json 'variables' declares complex-valued symbol(s) {all_cx_syms[:6]}. "
+                        f"Set verification_contract.numeric_domain to '{sug_nd}' (or another matching mode from {list(NUMERIC_DOMAIN_MODES)}) "
+                        "to align with your declared variable domains."
+                    )
+    if str((cfg_s1_cond.get("experiments") or {}).get("stage2_conditioning_lint", "on")) != "off":
+        vc_s1 = data.get("verification_contract")
+        if isinstance(vc_s1, dict) and vc_s1.get("equivalence_mode") == "approximate_tolerance":
+            prec_mode_s1 = resolve_manifest_precision(data)
+            dt_s1 = resolve_numeric_dtype_pair(resolve_manifest_numeric_domain(data), prec_mode_s1)
+            ulp_floor_s1 = float(dt_s1["ulp100_rtol_floor"])  # type: ignore[arg-type]
+            rtol_s1 = vc_s1.get("rtol")
+            if ulp_floor_s1 > 0.0 and isinstance(rtol_s1, (int, float)) and 0.0 < float(rtol_s1) < ulp_floor_s1:
+                prec_lbl_s1 = "Float64" if prec_mode_s1 == "float64" else ("Float32" if prec_mode_s1 == "float32" else prec_mode_s1)
+                errors.append(
+                    f"Sub-100-ULP {prec_lbl_s1} Contract Tolerance (verification_contract.precision='{prec_mode_s1}', rtol={float(rtol_s1):g} < {ulp_floor_s1:g}): "
+                    f"Multi-operation {prec_mode_s1} arithmetic (eps={float(dt_s1['machine_eps']):.3g}) accumulates O(10..100) ULPs of rounding error across Hypothesis domains. "
+                    f"Set verification_contract.rtol >= {ulp_floor_s1:g} for precision='{prec_mode_s1}'."
                 )
 
     return errors
@@ -931,6 +1055,8 @@ def validate_mapping_structure(data, cwd):
             errors.append("'public_interface' must specify 'target_module' (or 'module_name').")
         elif ".." in mod_name or "/" in mod_name or "\\" in mod_name:
             errors.append(f"Invalid 'target_module' ({mod_name!r}): path traversal or directory separators are prohibited.")
+        elif validate_non_shadowing_target_module(mod_name, re.sub(r"[^a-z0-9]+", "_", str(data.get("concept_name") or "").lower()).strip("_")) is not None:
+            errors.append(validate_non_shadowing_target_module(mod_name, re.sub(r"[^a-z0-9]+", "_", str(data.get("concept_name") or "").lower()).strip("_")) or "")
         else:
             fsm_mp_check = load_pipeline_fsm(Path(cwd)) if (Path(cwd) / FSM_FILE_NAME).is_file() else {}
             mandated_tm = str(
@@ -1030,6 +1156,87 @@ def validate_mapping_structure(data, cwd):
                 om.get("operation") or om.get("math_operation") or om.get("spec_id")
             ):
                 errors.append(f"operation_mappings[{idx}] must specify 'operation', 'math_operation', or 'spec_id'.")
+
+
+    cfg_s2_cond = load_pipeline_config(cwd) if cwd is not None else DEFAULT_CONFIG
+    if str((cfg_s2_cond.get("experiments") or {}).get("stage2_conditioning_lint", "on")) != "off":
+        for _idx_d, _obl_d in enumerate(obls if isinstance(obls, list) else []):
+            if not isinstance(_obl_d, dict):
+                continue
+            obl_id = _obl_d.get("obligation_id") or _obl_d.get("id") or f"OBL-{_idx_d + 1}"
+            fp_str = str(_obl_d.get("formal_predicate") or "").strip()
+            if not fp_str:
+                continue
+            try:
+                fp_ast_d = ast.parse(fp_str, mode="eval")
+                has_det_call = any(
+                    isinstance(nd_d, ast.Call)
+                    and (
+                        (isinstance(nd_d.func, ast.Name) and nd_d.func.id == "det")
+                        or (isinstance(nd_d.func, ast.Attribute) and nd_d.func.attr == "det")
+                    )
+                    for nd_d in ast.walk(fp_ast_d)
+                )
+                if has_det_call:
+                    has_scale_guard = any(
+                        (isinstance(nd_s, ast.Attribute) and nd_s.attr in ("norm", "svdvals", "slogdet", "cond"))
+                        or (isinstance(nd_s, ast.Name) and nd_s.id in ("norm", "svdvals", "slogdet", "max"))
+                        or isinstance(nd_s, ast.Pow)
+                        for nd_s in ast.walk(fp_ast_d)
+                    )
+                    compares_zero = False
+                    for nd_c in ast.walk(fp_ast_d):
+                        if isinstance(nd_c, ast.Call):
+                            fn_c = nd_c.func.id if isinstance(nd_c.func, ast.Name) else (nd_c.func.attr if isinstance(nd_c.func, ast.Attribute) else "")
+                            if fn_c in ("isclose", "allclose") and len(nd_c.args) >= 2:
+                                a1 = nd_c.args[1]
+                                if isinstance(a1, ast.Constant) and isinstance(a1.value, (int, float)) and float(a1.value) == 0.0:
+                                    compares_zero = True
+                        elif isinstance(nd_c, ast.Compare) and any(isinstance(op_c, (ast.Lt, ast.LtE)) for op_c in nd_c.ops):
+                            for cmp_v in nd_c.comparators:
+                                if isinstance(cmp_v, ast.Constant) and isinstance(cmp_v.value, (int, float)) and 0.0 < float(cmp_v.value) <= 1e-2:
+                                    compares_zero = True
+                    if compares_zero and not has_scale_guard:
+                        errors.append(
+                            f"Ill-Conditioned Unscaled Determinant Predicate in '{obl_id}' (Stage 2 Conditioning Gate): "
+                            "det(A) scales as O(||A||^n), so comparing det(...) to 0 with a fixed unscaled scalar tolerance "
+                            "fails on valid matrices with ||A|| > 1 (and underflows for ||A|| < 1). Rewrite formal_predicate "
+                            "using a scale-invariant residual (e.g. ||A @ v - lam * v|| <= rtol * max(||A|| * ||v||, 1.0) + atol, "
+                            "or scale determinant tolerance by max(np.linalg.norm(A), 1.0)**A.shape[0])."
+                        )
+                prec_cond_s2 = resolve_manifest_precision(Path(cwd)) if (Path(cwd) / "manifest.json").is_file() else "float64"
+                ulp_floor_s2 = float(resolve_numeric_dtype_pair("real", prec_cond_s2)["ulp100_rtol_floor"])  # type: ignore[arg-type]
+                for nd_ic in ast.walk(fp_ast_d):
+                    if isinstance(nd_ic, ast.Call):
+                        fn_ic = nd_ic.func.id if isinstance(nd_ic.func, ast.Name) else (nd_ic.func.attr if isinstance(nd_ic.func, ast.Attribute) else "")
+                        if fn_ic in ("isclose", "allclose", "assert_allclose"):
+                            kw_map_ic = {kw_i.arg: kw_i.value for kw_i in nd_ic.keywords if kw_i.arg}
+                            for rk_ic in ("rtol", "rel_tol"):
+                                rv_node = kw_map_ic.get(rk_ic)
+                                if ulp_floor_s2 > 0.0 and isinstance(rv_node, ast.Constant) and isinstance(rv_node.value, (int, float)) and 0.0 < float(rv_node.value) < ulp_floor_s2:
+                                    prec_lbl_s2 = "Float64" if prec_cond_s2 == "float64" else ("Float32" if prec_cond_s2 == "float32" else prec_cond_s2)
+                                    errors.append(
+                                        f"Sub-100-ULP {prec_lbl_s2} Tolerance in '{obl_id}' ({rk_ic}={float(rv_node.value):g} < {ulp_floor_s2:g}): "
+                                        f"Multi-operation {prec_cond_s2} arithmetic accumulates O(10..100) ULPs of rounding error across Hypothesis domains. "
+                                        f"Set rtol/rel_tol >= {ulp_floor_s2:g} in formal_predicate."
+                                    )
+                            if len(nd_ic.args) >= 2 and isinstance(nd_ic.args[1], ast.Constant) and isinstance(nd_ic.args[1].value, (int, float)) and float(nd_ic.args[1].value) == 0.0:
+                                lhs_ic = nd_ic.args[0]
+                                has_cancel_binop = any(isinstance(sub_b, ast.BinOp) and isinstance(sub_b.op, (ast.Add, ast.Sub, ast.MatMult)) for sub_b in ast.walk(lhs_ic))
+                                av_node = kw_map_ic.get("atol") or kw_map_ic.get("abs_tol")
+                                if has_cancel_binop and (
+                                    av_node is None
+                                    or (isinstance(av_node, ast.Constant) and isinstance(av_node.value, (int, float)) and float(av_node.value) < 1e-10)
+                                ):
+                                    errors.append(
+                                        f"Zero-Target rtol Annihilation in '{obl_id}' (Stage 2 Conditioning Gate): "
+                                        f"Comparing cancellation expression against 0.0 in '{fn_ic}(..., 0.0)' makes rtol * |0.0| == 0, "
+                                        "forcing an unscaled bare atol (< 1e-10) that fails whenever input norms exceed O(1). "
+                                        "Rewrite as a two-sided comparison 'allclose(LHS, RHS, rtol=..., atol=...)' (so rtol scales with |RHS|) "
+                                        "or scale atol by input norm (e.g. atol=1e-12 * max(1.0, np.hypot(a, b)))."
+                                    )
+            except Exception:
+                pass
 
     pre_asserts = data.get("precondition_assertions")
     if not isinstance(pre_asserts, list) or any(not isinstance(a, str) or not a.strip() for a in pre_asserts):
@@ -1181,7 +1388,20 @@ def validate_mapping_structure(data, cwd):
                         covered_stem = bool(sym_variants) and any(
                             sv in all_mapped_syms or sv.lower().lstrip("_") in norm_declared for sv in sym_variants
                         )
-                        if not covered_fk and not covered_stem:
+                        covered_split = False
+                        if "," in v_clean:
+                            split_parts = [sp.strip().strip("$").strip() for sp in v_clean.split(",") if sp.strip().strip("$").strip()]
+                            if len(split_parts) >= 2:
+                                covered_split = all(
+                                    (sp in all_mapped_syms)
+                                    or (sp.lower().lstrip("_") in norm_declared)
+                                    or any(
+                                        sv in all_mapped_syms or sv.lower().lstrip("_") in norm_declared
+                                        for sv in normalize_math_symbol_variants(sp)
+                                    )
+                                    for sp in split_parts
+                                )
+                        if not covered_fk and not covered_stem and not covered_split:
                             errors.append(
                                 f"Symbolic Parameter Parity Mismatch: manifest.json variable '{v_sym}' "
                                 f"(role='{v_role}') must appear verbatim in type_mappings[*].symbol "
@@ -1198,7 +1418,7 @@ def validate_mapping_structure(data, cwd):
                                         f"Opaque Container Type Prohibited on parameter '{p_chk.get('name')}' ('{pt_s}'): "
                                         "replace bare unparameterized containers ('dict', 'Dict[str, Any]', bare 'list'/'tuple') "
                                         "with explicit typed parameters or parameterized generics (e.g. 'NDArray[np.float64]', "
-                                        "'float', 'int', 'list[NDArray[np.complex128]]', 'tuple[int, int]')."
+                                        "'float', 'int', 'list[NDArray[np.float64]]', 'tuple[int, int]')."
                                     )
                 errors.extend(_validate_mapping_stub_composition_types(data, Path(cwd)))
         except Exception:
@@ -1257,8 +1477,17 @@ def validate_mapping_structure(data, cwd):
                 continue
             try:
                 fp_tree = ast.parse(fp, mode="eval")
+                guard_test_nodes: set[int] = set()
+                for n_if in ast.walk(fp_tree):
+                    if (
+                        isinstance(n_if, ast.IfExp)
+                        and isinstance(n_if.orelse, ast.Constant)
+                        and n_if.orelse.value is True
+                    ):
+                        for g_sub in ast.walk(n_if.test):
+                            guard_test_nodes.add(id(g_sub))
                 for sub_n in ast.walk(fp_tree):
-                    if isinstance(sub_n, ast.Compare):
+                    if isinstance(sub_n, ast.Compare) and id(sub_n) not in guard_test_nodes:
                         viol = _compare_continuous_eq_violation(sub_n, check_binop=True)
                         if viol:
                             errors.append(
@@ -1269,6 +1498,93 @@ def validate_mapping_structure(data, cwd):
                             break
             except Exception:
                 pass
+
+    cfg_nd_s2 = load_pipeline_config(cwd) if cwd is not None else DEFAULT_CONFIG
+    if (
+        str((cfg_nd_s2.get("experiments") or {}).get("numeric_domain_gate", "on")) != "off"
+        and cwd is not None
+        and (Path(cwd) / "manifest.json").is_file()
+    ):
+        nd_mode_s2 = resolve_manifest_numeric_domain(Path(cwd))
+        if data.get("numeric_domain") is not None:
+            map_nd_norm = normalize_numeric_domain_mode(data.get("numeric_domain"))
+            if map_nd_norm is None:
+                errors.append(
+                    f"Invalid mapping.json 'numeric_domain' ({data.get('numeric_domain')!r}): expected one of {list(NUMERIC_DOMAIN_MODES)}."
+                )
+            elif map_nd_norm != nd_mode_s2:
+                errors.append(
+                    f"Numeric Domain Mismatch: mapping.json declares numeric_domain='{map_nd_norm}', "
+                    f"but manifest.json specifies numeric_domain='{nd_mode_s2}'."
+                )
+        prec_mode_s2 = resolve_manifest_precision(Path(cwd))
+        dt_s2 = resolve_numeric_dtype_pair(nd_mode_s2, prec_mode_s2)
+        real_arr_s2 = str(dt_s2["real_array_type"])
+        cx_arr_s2 = str(dt_s2["complex_array_type"])
+        cx_type_re = re.compile(r"\b(?:complex|complex128|complex64|cfloat|cdouble|Complex)\b")
+        pub_s2 = data.get("public_interface") if isinstance(data.get("public_interface"), dict) else {}
+        eps_s2 = [ep_i for ep_i in (pub_s2.get("entrypoints") or []) if isinstance(ep_i, dict)] if isinstance(pub_s2.get("entrypoints"), list) else []
+        is_factorized_rvc_s2 = nd_mode_s2 == "real_via_complex" and len(eps_s2) >= 2
+        if nd_mode_s2 in ("real", "real_to_complex") or (nd_mode_s2 == "real_via_complex" and not is_factorized_rvc_s2):
+            for ep_nd in eps_s2:
+                ep_nm_nd = str(ep_nd.get("name") or "<entrypoint>")
+                for prm_nd in (ep_nd.get("parameters") or []):
+                    if isinstance(prm_nd, dict) and cx_type_re.search(str(prm_nd.get("type") or "")):
+                        errors.append(
+                            f"Numeric-Domain Parameter Violation (numeric_domain='{nd_mode_s2}'): entrypoint '{ep_nm_nd}' parameter "
+                            f"'{prm_nd.get('name')}' uses complex type '{prm_nd.get('type')}', but inputs under '{nd_mode_s2}' are strictly real. "
+                            f"Use 'float' or '{real_arr_s2}'."
+                        )
+        if nd_mode_s2 in ("real", "complex_to_real") or (nd_mode_s2 == "real_via_complex" and not is_factorized_rvc_s2):
+            for ep_nd in eps_s2:
+                ep_nm_nd = str(ep_nd.get("name") or "<entrypoint>")
+                ret_nd = str(ep_nd.get("return_type") or ep_nd.get("returns") or "")
+                if cx_type_re.search(ret_nd):
+                    errors.append(
+                        f"Numeric-Domain Return Violation (numeric_domain='{nd_mode_s2}'): entrypoint '{ep_nm_nd}' declares complex return_type "
+                        f"'{ret_nd}', but outputs under '{nd_mode_s2}' are strictly real/discrete ('float', 'int', 'bool', '{real_arr_s2}'). "
+                        "Keep return_type real, enforce O(1)/O(N) real-domain boundaries in 'precondition_assertions', and reserve 'assumptions' for higher-order hypotheses."
+                    )
+        if is_factorized_rvc_s2:
+            has_real_in_ep = any(
+                not any(isinstance(pm, dict) and cx_type_re.search(str(pm.get("type") or "")) for pm in (ep_nd.get("parameters") or []))
+                for ep_nd in eps_s2
+            )
+            has_real_out_ep = any(
+                not cx_type_re.search(str(ep_nd.get("return_type") or ep_nd.get("returns") or ""))
+                for ep_nd in eps_s2
+            )
+            if not (has_real_in_ep and has_real_out_ep):
+                errors.append(
+                    "Numeric-Domain Pipeline Violation (numeric_domain='real_via_complex'): a factorized multi-entrypoint pipeline must include "
+                    "at least one strictly real-input entrypoint (R -> C) and at least one strictly real-output entrypoint (C -> R)."
+                )
+        if nd_mode_s2 == "real_to_complex" and eps_s2:
+            has_cx_ret = any(
+                isinstance(ep_nd, dict) and cx_type_re.search(str(ep_nd.get("return_type") or ep_nd.get("returns") or ""))
+                for ep_nd in eps_s2
+            )
+            if not has_cx_ret:
+                errors.append(
+                    "Numeric-Domain Return Mismatch (numeric_domain='real_to_complex'): at least one entrypoint return_type must declare "
+                    f"'complex' or '{cx_arr_s2}' (or set numeric_domain='real' / 'real_via_complex' in manifest.json if outputs are real)."
+                )
+        if nd_mode_s2 == "real":
+            for tm_nd in (data.get("type_mappings") or []):
+                if isinstance(tm_nd, dict) and cx_type_re.search(str(tm_nd.get("computational_type") or "")):
+                    errors.append(
+                        f"Real-Domain Type Mapping Violation (numeric_domain='real'): symbol '{tm_nd.get('symbol')}' maps to complex type "
+                        f"'{tm_nd.get('computational_type')}'. Use real types ('float', '{real_arr_s2}') under numeric_domain='real'."
+                    )
+            cx_pred_re = re.compile(r"\bcmath\.|\bcomplex128\b|\bcomplex64\b|\b\d+(?:\.\d*)?[jJ]\b")
+            for obl_nd in (obls if isinstance(obls, list) else []):
+                if isinstance(obl_nd, dict):
+                    fp_nd = str(obl_nd.get("formal_predicate") or obl_nd.get("formal_property") or "")
+                    if cx_pred_re.search(fp_nd):
+                        errors.append(
+                            f"Real-Domain Predicate Violation (numeric_domain='real'): obligation '{obl_nd.get('obligation_id') or obl_nd.get('id')}' "
+                            "uses complex literals/types in formal_predicate under a purely real specification."
+                        )
 
     return errors
 
@@ -1634,6 +1950,61 @@ def validate_target_module_entrypoints(py_path: Path, cwd: Path) -> list[str]:
                         f"Line {node.lineno}: Entrypoint '{ep_name}' positional parameter names ({actual_pos[:len(spec_fixed)]}) "
                         f"do not match mapping.json parameter names ({spec_fixed}). Preserve exact parameter names so keyword calls succeed."
                     )
+
+    # Enforce 5-mode `numeric_domain` and `precision` AST rules on Stage 3 implementation module when `manifest.json` is present.
+    cfg_nd_s3 = load_pipeline_config(cwd)
+    if str((cfg_nd_s3.get("experiments") or {}).get("numeric_domain_gate", "on")) != "off" and (cwd / "manifest.json").is_file():
+        nd_mode_s3 = resolve_manifest_numeric_domain(cwd)
+        prec_mode_s3 = resolve_manifest_precision(cwd)
+        dt_s3 = resolve_numeric_dtype_pair(nd_mode_s3, prec_mode_s3)
+        cx_ann_re_s3 = re.compile(r"\b(?:complex|complex128|complex64|cfloat|cdouble|Complex)\b")
+
+        def _ann_is_cx(ann_node: ast.AST | None) -> bool:
+            if ann_node is None:
+                return False
+            try:
+                return bool(cx_ann_re_s3.search(ast.unparse(ann_node)))
+            except Exception:
+                return any(
+                    (isinstance(n_a, ast.Name) and n_a.id in ("complex", "complex128", "complex64", "Complex"))
+                    or (isinstance(n_a, ast.Attribute) and n_a.attr in ("complex128", "complex64", "cfloat", "cdouble"))
+                    for n_a in ast.walk(ann_node)
+                )
+
+        is_factorized_rvc_s3 = nd_mode_s3 == "real_via_complex" and len(raw_eps) >= 2
+        for ep_nm_s3, ep_nd_s3 in top_defs.items():
+            if ep_nm_s3.startswith("_") or not isinstance(ep_nd_s3, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if nd_mode_s3 in ("real", "real_to_complex") or (nd_mode_s3 == "real_via_complex" and not is_factorized_rvc_s3):
+                all_args_s3 = list(ep_nd_s3.args.posonlyargs) + list(ep_nd_s3.args.args) + list(ep_nd_s3.args.kwonlyargs)
+                if ep_nd_s3.args.vararg is not None:
+                    all_args_s3.append(ep_nd_s3.args.vararg)
+                for a_s3 in all_args_s3:
+                    if _ann_is_cx(a_s3.annotation):
+                        errs.append(
+                            f"Line {a_s3.lineno} (Numeric-Domain Stage 3 Gate): Public parameter '{a_s3.arg}' in '{ep_nm_s3}' uses a complex "
+                            f"type annotation under numeric_domain='{nd_mode_s3}' (inputs must be real float/{dt_s3['real_array_type']})."
+                        )
+            if (nd_mode_s3 in ("real", "complex_to_real") or (nd_mode_s3 == "real_via_complex" and not is_factorized_rvc_s3)) and _ann_is_cx(ep_nd_s3.returns):
+                errs.append(
+                    f"Line {ep_nd_s3.lineno} (Numeric-Domain Stage 3 Gate): Public entrypoint '{ep_nm_s3}' declares a complex return annotation "
+                    f"under numeric_domain='{nd_mode_s3}' (outputs must be real/discrete)."
+                )
+        if nd_mode_s3 == "real":
+            for sub_s3 in ast.walk(tree):
+                if isinstance(sub_s3, ast.Import) and any(al.name == "cmath" for al in sub_s3.names):
+                    errs.append(f"Line {sub_s3.lineno} (Real-Domain Stage 3 Gate): 'import cmath' is prohibited when numeric_domain='real'.")
+                    break
+                if isinstance(sub_s3, ast.ImportFrom) and sub_s3.module == "cmath":
+                    errs.append(f"Line {sub_s3.lineno} (Real-Domain Stage 3 Gate): 'from cmath import ...' is prohibited when numeric_domain='real'.")
+                    break
+                if isinstance(sub_s3, ast.Constant) and isinstance(sub_s3.value, complex):
+                    errs.append(f"Line {sub_s3.lineno} (Real-Domain Stage 3 Gate): Imaginary literal '{sub_s3.value!r}' is prohibited when numeric_domain='real' (R -> R -> R).")
+                    break
+                if isinstance(sub_s3, ast.Attribute) and sub_s3.attr in ("complex128", "complex64", "cfloat", "cdouble"):
+                    errs.append(f"Line {sub_s3.lineno} (Real-Domain Stage 3 Gate): 'np.{sub_s3.attr}' is prohibited when numeric_domain='real'; use '{dt_s3['np_real_dtype']}'.")
+                    break
+
     return errs
 
 __all__ = [

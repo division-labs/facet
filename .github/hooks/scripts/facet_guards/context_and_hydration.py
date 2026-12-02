@@ -20,12 +20,16 @@ import time
 from .constants_and_context import (
     ALLOWED_SUBAGENTS,
     CHECKPOINT_CTA_TEXT,
+    STAGE_OUTPUT_CARD_TITLES,
     FSM_FILE_NAME,
     SCRATCH_DIR_NAME,
     STAGE_SPINNER_LABELS,
     compute_file_sha256,
     get_payload_cwd,
     get_session_id,
+    resolve_manifest_numeric_domain,
+    resolve_manifest_precision,
+    resolve_numeric_dtype_pair,
 )
 from .state_locks_and_seals import (
     atomic_write_text,
@@ -101,31 +105,35 @@ def build_canonical_specialist_task_prompt(
             )
         return f"[CANONICAL STAGE 0V TASK]: {action} '{cwd / 'SOURCE_OCR.md'}' from visual/PDF inputs in 'research/' (1 plate at a time) with 3-tier TEI P5 epistemic markup."
     if agent_type == "Researcher":
-        is_s1 = cur_stage in ("STAGE_1_SPECIFICATION", "STAGE_1_CRITIC") or (cwd / "RESEARCH.md").is_file() or (cwd / "manifest.json").is_file()
+        is_s1 = cur_stage != "STAGE_0_IDEATION" and (
+            cur_stage in ("STAGE_1_SPECIFICATION", "STAGE_1_CRITIC")
+            or (cwd / "RESEARCH.md").is_file()
+            or (cwd / "manifest.json").is_file()
+        )
         if is_s1:
             verb = "Apply a minimal scoped 'edit' to" if (cwd / "manifest.json").is_file() else "Author"
             src_basis = "approved 'RESEARCH.md' (pre-hydrated in context)" if (cwd / "RESEARCH.md").is_file() else "the caller specification and local sources"
             return (
                 f"[CANONICAL STAGE 1 TASK]: {verb} '{cwd / 'manifest.json'}' faithfully from {src_basis} "
-                "(extract every governing and auxiliary closed-form SPEC-k equation, exact variable domains/shapes, and tolerances; preserve the full caller input domain and record textbook convergence sufficiency conditions under 'assumptions')."
+                "(extract every governing and auxiliary closed-form SPEC-k equation, define every non-standard operator/selector/index-map and domain-support constraint explicitly in 'variables'/'constraints', preserve the full caller input domain, and invoke 'create'/'edit' BEFORE emitting '### Stage Briefing')."
             )
         verb0 = "Apply a minimal scoped 'edit' to" if (cwd / "RESEARCH.md").is_file() else "Author"
         return (
             f"[CANONICAL STAGE 0 TASK]: {verb0} '{cwd / 'RESEARCH.md'}' synthesizing canonical literature formulations, trade-offs, "
-            "and a complete Section 5 Specification Extraction Dossier (all closed-form sub-equations with zero undefined RHS symbols, exact variable domains/shapes, published anchor benchmarks, and any OCR uncertainties)."
+            "and a complete Section 5 Specification Extraction Dossier (all closed-form sub-equations, operator/index-map definitions, and domain-support constraints with zero undefined symbols; invoke 'create'/'edit' BEFORE emitting '### Stage Briefing')."
         )
     if agent_type == "Formalist":
         verb_f = "Apply a minimal scoped 'edit' / 'code_patch.py replace-json' to" if (cwd / "mapping.json").is_file() else "Author"
         return (
             f"[CANONICAL STAGE 2 TASK]: {verb_f} '{cwd / 'mapping.json'}' from approved 'manifest.json', preserving exact caller module/entrypoint/parameter names, "
-            "valid Python 'eval' expressions in 'formal_predicate', O(1)/O(N) structural preconditions only, finite-precision iteration budgets, and symmetric near-zero pole guards."
+            "complete solvability parameters/preconditions, valid Python 'eval' expressions in 'formal_predicate', O(1)/O(N) structural preconditions only, and symmetric near-zero pole guards."
         )
     if agent_type == "Engineer":
         tmod = _get_declared_target_module(cwd) or f"{fsm.get('concept_slug') or 'module'}.py"
         verb_e = "Apply minimal scoped 'edit' / 'code_patch.py' repairs to" if (cwd / tmod).is_file() else "Implement"
         return (
             f"[CANONICAL STAGE 3 TASK]: {verb_e} '{cwd / tmod}' satisfying 'mapping.json' and 'manifest.json' "
-            "(coerce ArrayLike inputs via 'np.asarray', guard rational poles symmetrically via 'abs(denom) <= eps', write 'requirements.txt' only if packages are missing from './.venv', and keep '<|thought|>' <= 15 lines without drafting code blocks inside '<|thought|>')."
+            "(accept ArrayLike via 'np.asarray' on NDArray/sequence parameters while honoring mapping.json 'precondition_assertions' strictly on scalar types, guard rational poles symmetrically via 'np.finfo(dtype).eps', write 'requirements.txt' only if packages are missing from './.venv', and invoke 'create'/'edit' FIRST without dumping code blocks in chat text)."
         )
     if agent_type == "Auditor":
         if cur_stage in ("STAGE_1_CRITIC", "STAGE_2_CRITIC"):
@@ -370,16 +378,37 @@ def _compile_engineer_hydration_blocks(cwd: Path, man_p: Path, map_p: Path) -> l
     constraints = [str(c) for c in (mj.get("constraints") or []) if c]
     assumptions = [str(a) for a in (mpj.get("assumptions") or []) if a]
     pseudocode = mpj.get("algorithm_pseudocode")
-    pkgs = [str(pk) for pk in (mpj.get("suggested_packages") or []) if pk]
+    raw_pkgs = mpj.get("suggested_packages")
+    if isinstance(raw_pkgs, str):
+        pkgs = [pk.strip() for pk in raw_pkgs.split(",") if pk.strip()]
+    elif isinstance(raw_pkgs, list):
+        pkgs = [str(pk).strip() for pk in raw_pkgs if str(pk).strip()]
+    else:
+        pkgs = []
+    vc_sh = mj.get("verification_contract") if isinstance(mj.get("verification_contract"), dict) else {}
+    nd_sh = resolve_manifest_numeric_domain(mj)
+    prec_sh = resolve_manifest_precision(mj)
+    dt_sh = resolve_numeric_dtype_pair(nd_sh, prec_sh)
 
     if eff_hyd_mode == "unified_build_sheet":
         sh_lines = [
             "<hydrated_artifact name=\"engineering_build_sheet\">",
             f"# Engineering Build Sheet: {concept} (`{tmod}`)",
             f"- **Source Citation:** {cite_title} ({cite_year}){f' — {cite_authors}' if cite_authors else ''}{f' · {cite_url}' if cite_url else ''}",
+            f"- **Numeric Domain & Precision:** `numeric_domain={nd_sh}` · `precision={prec_sh}`"
+            + (
+                f" (purely real R -> R -> R: use float/{dt_sh['real_array_type']} only, zero complex/cmath/1j)"
+                if nd_sh == "real"
+                else f" (active array dtypes: {dt_sh['real_array_type']} / {dt_sh['complex_array_type']}; scale internal pole/residual guards by np.finfo({dt_sh['np_real_dtype']}).eps)"
+            ),
         ]
         if pkgs:
             sh_lines.append(f"- **Suggested Packages:** {', '.join(pkgs)}")
+        if len(specs) >= 6:
+            sh_lines.append(
+                "- **Modular Operator Decomposition (`>= 6` SPECs):** Factor distinct mathematical sub-operators into small `_private` helper functions "
+                "and verify each factor empirically via fast `./.venv/bin/python -c` probes rather than deriving multi-stage algebra in `<|thought|>`."
+            )
         sh_lines.append("\n## 1. Locked Public Interface (`public_interface.entrypoints`)")
         for ep in entrypoints:
             sig_s, _ = _format_entrypoint_signature_py(ep)
@@ -612,8 +641,10 @@ def compile_epistemic_working_set(
 
     fsm_hyd = load_pipeline_fsm(cwd) if (cwd / FSM_FILE_NAME).is_file() else {}
     cur_stg_hyd = str(fsm_hyd.get("current_stage") or "")
-    is_markov_s1 = _is_markovian_stage1_with_research_md(cwd)
-    is_any_s1 = is_markov_s1 or cur_stg_hyd in ("STAGE_1_SPECIFICATION", "STAGE_1_CRITIC") or man_p.is_file()
+    is_markov_s1 = _is_markovian_stage1_with_research_md(cwd, cur_stg_hyd)
+    is_any_s1 = cur_stg_hyd != "STAGE_0_IDEATION" and (
+        is_markov_s1 or cur_stg_hyd in ("STAGE_1_SPECIFICATION", "STAGE_1_CRITIC") or man_p.is_file()
+    )
 
     if agent_name == "Researcher" and not is_any_s1:
         if not selective_s2_s3:
@@ -627,7 +658,7 @@ def compile_epistemic_working_set(
             "<hydrated_schema_summary name=\"research_template.md\">\n"
             "Required RESEARCH.md structure: (1) Problem Formulation & Source Provenance, (2) Candidate Algorithms & Literature Survey (citing retrieved primary sources), "
             "(3) Comparative Trade-Off Matrix, (4) Recommended Architecture & Numerical Conditioning, and (5) Self-Contained Specification Extraction Dossier "
-            "(every closed-form governing and auxiliary sub-equation in '$$ ... $$' with zero undefined RHS symbols, exact variable domains/shapes, published anchor values, and any TEI P5 <uncertain>/<illegible/> provenance).\n"
+            "(every closed-form governing and auxiliary sub-equation in '$$ ... $$' with ZERO undefined RHS/operator/selector symbols, explicit index-map and subspace/support constraints required for invertibility or well-posedness, exact variable domains/shapes, published anchor values, and any TEI P5 <uncertain>/<illegible/> provenance).\n"
             "</hydrated_schema_summary>"
         )
     elif agent_name == "Researcher" and is_any_s1:
@@ -647,13 +678,23 @@ def compile_epistemic_working_set(
                 + "\n".join(f"- {u}" for u in ocr_unc[:12])
                 + "\n</epistemic_ocr_uncertainties>"
             )
+        cfg_hyd_s1 = load_pipeline_config(cwd)
+        rdb_pol_s1 = str(((cfg_hyd_s1.get("experiments") or {}) if isinstance(cfg_hyd_s1, dict) else {}).get("real_domain_boundary_policy") or "algebraic_closure_plus_dbc")
+        nd_schema_clause = (
+            "numeric_domain ('real' DEFAULT [D_R->R: restrict partial real operations to their real-valued subdomain in 'constraints', or use 'real_to_complex' when unrestricted real inputs map into C because R is not algebraically closed] | 'real_via_complex' [R->C->R] | 'real_to_complex' [R->C->C] | 'complex_to_real' [C->C->R] | 'complex' [C->C->C]), "
+            if rdb_pol_s1 == "algebraic_closure_plus_dbc"
+            else "numeric_domain ('real' DEFAULT [R->R->R] | 'real_via_complex' [R->C->R] | 'real_to_complex' [R->C->C] | 'complex_to_real' [C->C->R] | 'complex' [C->C->C] — use 'real' unless the source/prompt explicitly invokes C), "
+        )
         blocks.append(
             "<hydrated_schema_summary name=\"schema.json\">\n"
             "Required top-level keys: concept_name (str), source_reference {title, doi_or_url, authors[str], year}, "
             "formal_specifications[{spec_id, representation_format ('latex'|'pseudocode'|...), expression, description, grounding_evidence, epistemic_status ('canonical'|'derived'|'assumption')}], "
-            "variables[{symbol, domain, dimensions, role ('input'|'parameter'|'output'|'internal'), unit, description}], "
-            "constraints[str], verification_contract {equivalence_mode ('approximate_tolerance'|'exact_equality'|...), precision, rtol, atol, invariants[str]}, "
-            "plus optional target_interface {target_module, allowed_imports, entrypoints} and ambiguities[str] (required when epistemic_ocr_uncertainties is present).\n"
+            "variables[{symbol, domain, dimensions, role ('input'|'parameter'|'output'|'internal'), unit, description}] "
+            "(SYMBOL CLOSURE: declare EVERY non-standard operator, index/selector map, or auxiliary symbol appearing in SPEC-k inside 'variables' or 'formal_specifications', and record any structural domain requirement in 'constraints' so downstream implementation requires zero guessing), "
+            "constraints[str], verification_contract {equivalence_mode ('approximate_tolerance'|'exact_equality'|...), "
+            f"{nd_schema_clause}"
+            "precision ('float64' DEFAULT unless reduced bit-width is intrinsic to the specification or requested by the caller; options: 'float64'|'float32'|'float16'|'int64'|'int32'|'arbitrary'), rtol, atol, invariants[str]}, "
+            "plus optional target_interface {target_module, allowed_imports, entrypoints} (populate 'entrypoints' ONLY when the user prompt or research/ code mandates exact Python function headers — otherwise set 'entrypoints': []) and ambiguities[str] (required when epistemic_ocr_uncertainties is present).\n"
             "</hydrated_schema_summary>"
         )
     elif agent_name == "Formalist" and man_p.is_file():
@@ -681,11 +722,29 @@ def compile_epistemic_working_set(
                 checklist_lines.append(
                     f"- Required manifest input/parameter symbols to include verbatim in type_mappings[*].symbol (keep Python entrypoint parameter names idiomatic): {req_syms}"
                 )
+            nd_fm = resolve_manifest_numeric_domain(mj_chk)
+            prec_fm = resolve_manifest_precision(mj_chk)
+            dt_fm = resolve_numeric_dtype_pair(nd_fm, prec_fm)
+            r_arr_fm = str(dt_fm["real_array_type"])
+            c_arr_fm = str(dt_fm["complex_array_type"])
+            sig_dig_fm = str(dt_fm["anchor_sig_digits"])
             checklist_lines.append(
-                "- Entrypoint Parameter Completeness: Every runtime mathematical input or parameter needed to evaluate SPEC-k (such as filter windows, band lengths, step sizes, or dimensions) MUST be passed explicitly in public_interface.entrypoints[*].parameters rather than left implicit in assumptions or type_mappings alone. NEVER collapse parameters into an opaque unparameterized 'dict', 'Dict[str, Any]', or bare 'list'/'tuple' — declare explicit typed parameters or parameterized generics (e.g. 'NDArray[np.float64]', 'float', 'int', 'list[NDArray[np.complex128]]', 'tuple[int, int]')."
+                f"- Entrypoint Parameter & Solvability Completeness: Pass all free runtime parameters of SPEC-k explicitly in public_interface.entrypoints[*].parameters (unless the caller prompt fixed the function arity), state exact array dimensions in precondition_assertions for every array or sequence parameter so implementation and verification share identical shapes, and encode any O(1)/O(N) domain restriction required for well-posedness in precondition_assertions. NEVER collapse parameters into an unparameterized 'dict', 'Dict[str, Any]', or bare 'list'/'tuple' — use explicit typed parameters or parameterized generics (e.g. '{r_arr_fm}', 'float', 'int', 'list[{r_arr_fm}]', 'tuple[int, int]')."
             )
+            if nd_fm == "real":
+                checklist_lines.append(
+                    f"- Active (numeric_domain='real', precision='{prec_fm}'): keep ALL public_interface parameters, return_type, type_mappings, and formal_predicate strictly real ('float', 'int', 'bool', '{r_arr_fm}' — NEVER introduce 'complex' or '{c_arr_fm}'; {sig_dig_fm} digit expected anchors). Encode any O(1)/O(N) domain boundary required for real-valued outputs in 'precondition_assertions' ('raise ValueError' when violated), and reserve 'assumptions' for expensive higher-order hypotheses."
+                )
+            elif nd_fm == "real_via_complex":
+                checklist_lines.append(
+                    f"- Active (numeric_domain='real_via_complex', precision='{prec_fm}'): single-entrypoint routines keep parameters and return_type strictly real ('{r_arr_fm}'); factorized analysis/synthesis pairs keep signal I/O real ('{r_arr_fm}') and intermediate spectral ports '{c_arr_fm}'."
+                )
+            else:
+                checklist_lines.append(
+                    f"- Active (numeric_domain='{nd_fm}', precision='{prec_fm}'): align real ('float'/'{r_arr_fm}') vs. complex ('complex'/'{c_arr_fm}') types with '{nd_fm}' ({sig_dig_fm} digit expected anchors)."
+                )
             checklist_lines.append(
-                f"- Active equivalence_mode: '{eq_mode}' (under 'approximate_tolerance', use np.allclose/math.isclose in formal_predicate rather than '==' on float literals unless setting '\"tolerance\": \"exact\"' for discrete int/bool checks)."
+                f"- Active equivalence_mode: '{eq_mode}' (under 'approximate_tolerance', use np.allclose/math.isclose rather than '==' on floats; on coupled array outputs where entries can be 0.0 while ||x|| > 1, scale atol by 'max(atol, atol * float(np.linalg.norm(x)))' so zero entries do not annihilate rtol)."
             )
         except Exception:
             pass
@@ -704,14 +763,12 @@ def compile_epistemic_working_set(
         blocks.extend(_compile_engineer_hydration_blocks(cwd, man_p, map_p))
         af_p = cwd / "AUDIT_FEEDBACK.json"
         if af_p.is_file() and af_p.stat().st_size <= 16384:
-            af_txt = af_p.read_text(encoding="utf-8", errors="replace").strip()
             blocks.append(
-                f"<hydrated_artifact name=\"AUDIT_FEEDBACK.json\">\n{af_txt}\n</hydrated_artifact>\n"
                 "<numeric_probe_first_directive>\n"
-                "[BOUNDED EMPIRICAL REPAIR — PATCH ONE FUNCTION AT A TIME]: 'AUDIT_FEEDBACK.json' is pre-hydrated above. "
-                "NEVER derive multi-operator adjoint/index algebra inside '<|thought|>' (keep '<|thought|>' <= 12 lines)! "
-                "Call 'view' on '<target_module>.py' FIRST, optionally run 1 '<1 s' './.venv/bin/python -c' numeric check on a tiny 4-element vector, "
-                "and patch ONE function per 'edit' call ('path' first; escalate 'MANIFEST_DEFECT: ...' or 'MAPPING_DEFECT: ...' if upstream equations/signatures are unsolvable).\n"
+                "[BOUNDED EMPIRICAL REPAIR — PATCH ONE FUNCTION AT A TIME]: 'AUDIT_FEEDBACK.json' and '<edit_scope_hint>' are provided below. "
+                "NEVER derive multi-operator algebra inside '<|thought|>' (keep '<|thought|>' <= 12 lines)! "
+                "Inspect '<target_module>.py' via 'view' (or '<edit_scope_hint>'), test sub-operators empirically on a tiny 4-element vector via './.venv/bin/python -c ...' or heredoc './.venv/bin/python - <<EOF', "
+                "and patch ONE function per 'edit' call ('path' first; if 'AUDIT_FEEDBACK.json' demands reconstructing information mathematically absent from 'mapping.json' parameters/preconditions, return 'Status: FAILED' with 'Alternative / Limitation Analysis: MAPPING_DEFECT: ...' or 'MANIFEST_DEFECT: ...').\n"
                 "</numeric_probe_first_directive>"
             )
     elif agent_name == "Auditor" and cur_stg_hyd == "STAGE_1_CRITIC":
@@ -719,16 +776,6 @@ def compile_epistemic_working_set(
             m1_txt = man_p.read_text(encoding="utf-8", errors="replace").strip()
             if len(m1_txt.encode("utf-8")) <= 32768:
                 blocks.append(f"<hydrated_artifact name=\"manifest.json\">\n{m1_txt}\n</hydrated_artifact>")
-        blocks.append(
-            "<stage1_executable_critic_directive>\n"
-            "[STAGE 1 EXECUTABLE EQUATION CRITIC]: You are auditing `manifest.json` in `STAGE_1_CRITIC` before Checkpoint 1 seals. "
-            "Run ONE `<1 s` read-only `./.venv/bin/python -c \"import numpy as np; ...\"` check evaluating the `SPEC-k` expressions "
-            "literally as written in `manifest.json` on a tiny asymmetric 3- or 4-element vector against `verification_contract.invariants`! "
-            "If any coupled identity fails numerically (e.g. missing complex conjugate/overbar, sign/index OCR misread like `k-k`, or missing divisor), "
-            "create `LOCAL_CRITIC.json` with `{\"status\": \"FAIL\", \"issues\": [\"<exact numerical residual and corrected equation>\"]}`; "
-            "otherwise create `LOCAL_CRITIC.json` with `{\"status\": \"PASS\", \"issues\": []}`.\n"
-            "</stage1_executable_critic_directive>"
-        )
     elif agent_name == "Auditor":
         for fn_a, p_a in (("manifest.json", man_p), ("mapping.json", map_p)):
             if p_a.is_file():
@@ -742,13 +789,32 @@ def compile_epistemic_working_set(
             "plus optional rewind_target and minimal_counterexample.\n"
             "</hydrated_schema_summary>"
         )
+        nd_aud = resolve_manifest_numeric_domain(man_p) if man_p.is_file() else "real"
+        prec_aud = resolve_manifest_precision(man_p) if man_p.is_file() else "float64"
+        dt_aud = resolve_numeric_dtype_pair(nd_aud, prec_aud)
+        np_r_aud = str(dt_aud["np_real_dtype"])
+        np_c_aud = str(dt_aud["np_complex_dtype"])
+        mag_aud = float(dt_aud["default_hypothesis_mag"])  # type: ignore[arg-type]
+        cx_idiom_tail = (
+            f" Active (numeric_domain='{nd_aud}', precision='{prec_aud}'): draw real caller inputs at `{np_r_aud}` (`st.floats(min_value=-{mag_aud:g}, max_value={mag_aud:g}, allow_nan=False, allow_infinity=False, allow_subnormal=False)`, `arrays(dtype={np_r_aud}, shape=..., elements=st.floats(...))` — do NOT pass `width=32` on decimal bounds like `0.1`, and NEVER generate complex inputs for real parameters)!"
+            if nd_aud in ("real", "real_via_complex", "real_to_complex")
+            else f" Active (numeric_domain='{nd_aud}', precision='{prec_aud}'): for complex parameters bound `st.complex_numbers(max_magnitude={mag_aud:g}, allow_nan=False, allow_infinity=False)` inside `arrays(dtype={np_c_aud}, shape=..., elements=...)`, and for real parameters use `arrays(dtype={np_r_aud}, shape=..., elements=st.floats(min_value=-{mag_aud:g}, max_value={mag_aud:g}, allow_nan=False, allow_infinity=False, allow_subnormal=False))` (without `width=32` on decimal bounds)."
+        )
         blocks.append(
             "<hypothesis_numpy_idioms>\n"
             "Canonical Hypothesis syntax: `from hypothesis import given, settings, strategies as st` and `from hypothesis.extra.numpy import arrays` "
-            "(NEVER `st.arrays`); use `st.integers(4, 64).filter(lambda k: ...)` (NEVER `filtered=`); annotate `@st.composite` as "
-            "`def gen_inputs(draw: st.DrawFn) -> tuple[...]:` (NEVER `Any`). Once pytest passes (`<verification_ready>`), call `create` on `VERIFICATION.md` immediately without further edits to `verify_*.py`.\n"
+            "(NEVER `st.arrays` and NEVER pass `allow_nan` directly to `arrays(...)` — pass float/complex bounds inside `elements=...`); use `st.integers(4, 64).filter(lambda k: ...)` (NEVER `filtered=`); annotate `@st.composite` as "
+            f"`def gen_inputs(draw: st.DrawFn) -> tuple[...]:` (NEVER import or use `Any`).{cx_idiom_tail} Honor every `manifest.json` `constraints`/`assumptions` invariant inside `@st.composite` so generators never sample inputs outside the mathematically valid domain! For coupled vector/matrix roundtrips where target entries can be 0.0 while ||x|| > 1, scale `atol` by target norm (`np.allclose(actual, target, rtol=RTOL, atol=max(ATOL, ATOL * float(np.linalg.norm(target))))` or `atol=ATOL + RTOL * float(np.linalg.norm(target))` when norm-relative error is specified). Once pytest passes (`<verification_ready>`), call `create` on `VERIFICATION.md` immediately without further edits to `verify_*.py`.\n"
             "</hypothesis_numpy_idioms>"
         )
+        if int(fsm_hyd.get("repair_attempts", 0) or 0) >= 1:
+            blocks.append(
+                "<solvability_triage_guard>\n"
+                "[REPEATED-FAILURE SOLVABILITY & GENERATOR AUDIT (`repair_attempts >= 1`)]: Before classifying a failing obligation as `IMPLEMENTATION_DEFECT` a second time, "
+                "test your counterexample directly against `manifest.json` equations: if NO function taking `mapping.json`'s `public_interface` parameters under `precondition_assertions` can satisfy the obligation on that input (e.g. output degrees of freedom `<` unconstrained input degrees of freedom, or an unbound selector/support assumption), "
+                "fix `verify_*.py` if your `@st.composite` generator violated a `manifest.json` constraint/assumption, or classify as `MAPPING_DEFECT` / `MANIFEST_DEFECT` in `AUDIT_FEEDBACK.json` rather than repeating `IMPLEMENTATION_DEFECT`!\n"
+                "</solvability_triage_guard>"
+            )
         stub_blk = _build_public_surface_stub_block(cwd)
         if stub_blk:
             blocks.append(stub_blk)
@@ -775,9 +841,11 @@ def render_orchestrator_handoff_brief(cwd: Path, active_stage: str, user_request
     )
     stripped_req = user_request.strip()
     if not stripped_req or stripped_req.lower() == "/approve" or stripped_req.lower().startswith("/approve "):
+        out_card_lbl = STAGE_OUTPUT_CARD_TITLES.get(effective_stage, "next checkpoint")
         req_body = (
-            f"Prior checkpoint approved. Execute ONLY stage '{effective_stage}' and HALT at its new human "
-            "checkpoint (not yet approved)."
+            f"Prior checkpoint approved. Advance from '{effective_stage}' through any automated sub-stages "
+            f"to the next human review gate ('{out_card_lbl}' or archival boundary) and HALT immediately — "
+            f"'{out_card_lbl}' is the OUTPUT of this turn and still awaits the user's next /approve."
         )
     else:
         req_body = user_request
@@ -819,9 +887,12 @@ def render_orchestrator_handoff_brief(cwd: Path, active_stage: str, user_request
             "Allowed: Delegate synchronous specialist stages via task (mode=sync) through archival; do not mutate files directly."
         )
     else:
-        goal_line = f"Goal: Execute ONLY stage '{effective_stage}' and stop at its checkpoint or archival boundary."
+        goal_line = (
+            f"Goal: Advance from stage '{effective_stage}' through any automated transitions "
+            "and stop immediately at the next active human checkpoint or archival boundary."
+        )
         allowed_line = (
-            "Allowed: Delegate strictly one synchronous specialist stage via task (mode=sync); do not mutate files directly."
+            "Allowed: Delegate synchronous specialist stage(s) via task (mode=sync) up to the next checkpoint; do not mutate files directly."
         )
     return (
         f"{goal_line}\n"
@@ -1043,38 +1114,19 @@ def build_role_workspace_map(
     return chr(10).join(items)
 
 
-def augment_specialist_task_prompt(
+def build_compact_specialist_task_header(
     cwd: Path, agent_type: str, raw_prompt: str, fsm: dict[str, object]
 ) -> str:
-    """Deterministically enrich ``task(prompt=...)`` with original request and feedback ledgers.
-
-    Uses ``preToolUse`` ``modifiedArgs["prompt"]`` so ``@Researcher``,
-    ``@Formalist``, ``@Engineer``, and ``@Auditor`` receive verbatim caller
-    skeletons, ``LOCAL_CRITIC.json`` notes, and ``AUDIT_FEEDBACK.json`` +
-    ``repair_history`` without relying on ``@Orchestrator`` prose summaries.
-
-    Args:
-        cwd: Workspace root directory.
-        agent_type: Target specialist role name.
-        raw_prompt: Original ``prompt`` string passed by ``@Orchestrator``.
-        fsm: Active pipeline FSM dictionary.
-
-    Returns:
-        Augmented prompt string (or ``raw_prompt`` unchanged when no additions apply).
-    """
-    # Replace `@Orchestrator`'s freehand `task(prompt)` with the canonical stage prompt plus `<caller_interface_contract>`, feedback ledgers, and `<edit_scope_hint>`.
+    """Build a compact 1-sentence stage task header without multi-KB XML history bloat."""
     cwd = Path(cwd)
     cfg_aug = load_pipeline_config(cwd)
     exp_aug = (cfg_aug.get("experiments") or {}) if isinstance(cfg_aug, dict) else {}
     ingress_mode_aug = str(exp_aug.get("source_ingress_mode") or "dual_tier_explicit_promotion")
-    cg_mode_aug = str(exp_aug.get("contract_and_gates") or "standard")
-    nl = chr(10)
     base_prompt = (
         build_canonical_specialist_task_prompt(cwd, agent_type, fsm)
         if agent_type in ALLOWED_SUBAGENTS
         else raw_prompt.strip()
     )
-    # Preserve any explicit visual/PDF target named by `@Orchestrator` instead of clobbering it with generic folder text.
     if agent_type == "Scribe" and ingress_mode_aug != "strict_research_clobber" and raw_prompt:
         cand_assets: list[str] = []
         pat_sc = (
@@ -1095,8 +1147,20 @@ def augment_specialist_task_prompt(
             base_prompt = (
                 f"[CANONICAL STAGE 0V TASK]: {action_aug} '{cwd / 'SOURCE_OCR.md'}' by staging `{cmd_args_aug}` via "
                 "'python3 .github/skills/technical-perception/scripts/prepare_visual_sources.py', inspecting staged plates STRICTLY 1 plate at a time via 'view', "
-                "and transcribing each plate sequentially ('create' for Plate 1, scoped 'edit' append for Plates 2..M) with 3-tier TEI P5 epistemic markup."
+                "and writing isolated '.pipeline_scratch/ocr_staging/plates/<plate_stem>.md' files via 'create' (or 'SOURCE_OCR.md' directly for a single plate) with 3-tier TEI P5 epistemic markup."
             )
+    return base_prompt
+
+
+def _build_specialist_contract_and_feedback_blocks(
+    cwd: Path, agent_type: str, fsm: dict[str, object]
+) -> list[str]:
+    """Assemble caller-contract, critic, rewind, and edit-scope XML blocks for ephemeral subagentStart injection."""
+    cwd = Path(cwd)
+    cfg_aug = load_pipeline_config(cwd)
+    exp_aug = (cfg_aug.get("experiments") or {}) if isinstance(cfg_aug, dict) else {}
+    cg_mode_aug = str(exp_aug.get("contract_and_gates") or "standard")
+    nl = chr(10)
     extras: list[str] = []
     orig_req = str(fsm.get("original_user_request") or "").strip()
     cur_stage = str(fsm.get("current_stage") or "")
@@ -1113,13 +1177,13 @@ def augment_specialist_task_prompt(
             contract_lines.append(f"- Mandatory Caller Entrypoint Signature(s): {sigs}")
         if cg_mode_aug in ("debiased_contract_ocr_gate", "axiomatic_split_and_loop_guard"):
             contract_lines.append(
-                "- Caller Domain Invariant: Preserve the caller's full valid mathematical input domain and Python list/ArrayLike "
-                "input compatibility without narrowing valid boundary cases (do not invent artificial domain restrictions absent from the problem)."
+                "- Caller Domain Invariant: Preserve the caller's full valid mathematical input domain without narrowing valid boundary cases "
+                "(for NDArray/sequence parameters accept Python list/ArrayLike; for scalar int/float/complex/bool parameters enforce mapping.json precondition_assertions strictly)."
             )
         else:
             contract_lines.append(
-                "- Caller Domain Invariant: Preserve the caller's full valid input domain (including zero, negative slopes/eigenvalues, "
-                "and Python list/ArrayLike inputs unless mathematically singular or explicitly excluded by the caller)."
+                "- Caller Domain Invariant: Preserve the caller's full valid input domain (including zero and negative slopes/eigenvalues unless mathematically singular or excluded by the caller; "
+                "for NDArray/sequence parameters accept Python list/ArrayLike, while for scalar int/float/complex/bool parameters honor mapping.json precondition_assertions strictly)."
             )
         extras.append(f"<caller_interface_contract>{nl}{nl.join(contract_lines)}{nl}</caller_interface_contract>")
         if orig_req:
@@ -1175,12 +1239,28 @@ def augment_specialist_task_prompt(
 
     if agent_type == "Auditor" and cur_stage in ("STAGE_1_CRITIC", "STAGE_2_CRITIC"):
         target_doc = "manifest.json" if cur_stage == "STAGE_1_CRITIC" else "mapping.json"
-        extras.append(
-            f"<local_critic_mandate>{nl}[{cur_stage} LOCAL SEMANTIC SPEC-CRITIC]: Inspect '{target_doc}' against the source equations and caller contract. "
-            f"Write '{cwd / 'LOCAL_CRITIC.json'}' via 'create' with '{{\"stage\": \"{cur_stage}\", \"status\": \"PASS\" | \"FAIL\", \"issues\": [...]}}', "
-            f"then conclude with your Subagent Handshake Receipt.{nl}</local_critic_mandate>"
+        s1_exec_clause = (
+            "Run ONE fast `<1 s` read-only `./.venv/bin/python -c \"import numpy as np; ...\"` (or heredoc `<<'EOF'`) check evaluating ALL coupled `SPEC-k` expressions literally as written on a small non-trivial toy input (using non-unit parameters so missing scale factors are exposed immediately) against `verification_contract.invariants`, AND verify SYMBOL & DOMAIN CLOSURE (every non-standard operator, index/selector map, or structural domain condition appearing in `SPEC-k` MUST be explicitly defined in `formal_specifications`, `variables`, and `constraints` so downstream implementation requires zero guessing). "
+            if cur_stage == "STAGE_1_CRITIC"
+            else "Verify `mapping.json` parameter/precondition solvability against `manifest.json` without invoking `bash`. "
         )
+        extras.append(
+            f"<local_critic_mandate>{nl}[{cur_stage} LOCAL EXECUTABLE & SYMBOL-CLOSURE CRITIC]: Inspect '{target_doc}' (pre-hydrated above). "
+            f"{s1_exec_clause}"
+            f"Write ONLY '{cwd / 'LOCAL_CRITIC.json'}' via 'create' (NEVER 'AUDIT_FEEDBACK.json', 'verify_*.py', or 'VERIFICATION.md') with "
+            f"'{{\"stage\": \"{cur_stage}\", \"status\": \"PASS\" | \"FAIL\", \"issues\": [...]}}' (include exact numerical residual or missing symbol/constraint definition when FAIL), "
+            f"then conclude immediately with your Subagent Handshake Receipt.{nl}</local_critic_mandate>"
+        )
+    return extras
 
+
+def augment_specialist_task_prompt(
+    cwd: Path, agent_type: str, raw_prompt: str, fsm: dict[str, object]
+) -> str:
+    """Deterministically enrich ``task(prompt=...)`` with original request and feedback ledgers."""
+    nl = chr(10)
+    base_prompt = build_compact_specialist_task_header(cwd, agent_type, raw_prompt, fsm)
+    extras = _build_specialist_contract_and_feedback_blocks(cwd, agent_type, fsm)
     if not extras:
         return base_prompt
     return (base_prompt.rstrip() + nl + nl + (nl + nl).join(extras)).strip()
@@ -1258,11 +1338,12 @@ def build_deterministic_stage_checklist(cwd: Path, role: str, fsm: dict[str, obj
                 steps.append("- [ ] Advance `S0 -> S1 (@Researcher) -> S2 (@Formalist) -> S3 (@Engineer) -> S4 (@Auditor) -> S5`")
         elif eff_st in ("STAGE_1_SPECIFICATION", "STAGE_1_CRITIC"):
             done_m = (cwd / "manifest.json").is_file()
+            lsc_chk = str(cfg.get("enable_local_spec_critic") or "off")
             steps.append(
                 f"- [{'x' if done_m and eff_st == 'STAGE_1_CRITIC' else ' '}] Delegate `@Researcher` (`STAGE_1_SPECIFICATION` -> `manifest.json`)"
             )
-            if eff_st == "STAGE_1_CRITIC":
-                steps.append("- [ ] Delegate `@Auditor` (`STAGE_1_CRITIC` -> `LOCAL_CRITIC.json`)")
+            if eff_st == "STAGE_1_CRITIC" or lsc_chk in ("s1_only", "s1_and_s2"):
+                steps.append("- [ ] Delegate `@Auditor` (`STAGE_1_CRITIC` -> `LOCAL_CRITIC.json`) whenever Stage 1 transitions to `STAGE_1_CRITIC`")
             if gov in ("strict-4-gate", "streamlined-2-gate"):
                 steps.append("- [ ] HALT immediately once Checkpoint 1 is reached")
         elif eff_st == "STAGE_2_MAPPING":
@@ -1314,8 +1395,8 @@ def build_deterministic_stage_checklist(cwd: Path, role: str, fsm: dict[str, obj
             ok_ep = bool(impl_status.get(nm, False))
             rows.append(f"- [{'x' if ok_ep else ' '}] `{nm}`")
         rows.append(
-            f"- [ ] Persist complete `{tmod}` in a single `create` call (or targeted `edit` when repairing), "
-            "run 1 concise `./.venv/bin/python -c` smoke check, then emit Handshake Receipt"
+            f"- [ ] Invoke `create` FIRST to persist `{tmod}` on disk (or targeted `edit` when repairing), "
+            "verify sub-operators inline via `./.venv/bin/python -c` (or heredoc `<<'EOF'`), then emit `### Stage Briefing` + `## Subagent Handshake Receipt`"
         )
         return "<stage_checklist>\n" + "\n".join(rows) + "\n</stage_checklist>"
 
@@ -1498,7 +1579,11 @@ def handle_subagent_start(payload, user_local_file=None):
                 f"- Schema First: Read '{cwd / 'manifest.json'}' and '{cwd / '.github/skills/formal-mapping/mapping_schema.json'}' via 'view' BEFORE creating 'mapping.json' "
                 "(each obligation uses 'obligation_id', 'spec_id', 'predicate_type', and pure expression 'formal_predicate' — NEVER statement assignments inside 'lambda')."
             )
-        f_res = discover_research_inputs(cwd)
+        f_res = discover_research_inputs(
+            cwd,
+            user_request=str(fsm.get("original_user_request") or ""),
+            cfg=cfg_fm,
+        )
         if f_res["text_files"]:
             lines.append(
                 f"- In-Scope Reference Text Files (workspace-relative paths): {', '.join(f_res['text_files'])} "
@@ -1514,27 +1599,13 @@ def handle_subagent_start(payload, user_local_file=None):
                 f"- Caller-Mandated Function Signatures (MUST match in public_interface.entrypoints): {', '.join(sig_summaries)} "
                 "(For variadic '*args', declare '{\"name\": \"*args\", \"type\": \"...\", \"kind\": \"var_positional\"}'; never add extra parameters absent from the caller's header!)"
             )
-        fb_f = cwd / "AUDIT_FEEDBACK.json"
-        if fb_f.is_file():
-            try:
-                fb_txt = fb_f.read_text(encoding="utf-8")[:1600]
-                orig_u = str(fsm.get("original_user_request") or "").strip()
-                lines.append(
-                    "- [UPSTREAM SPECIFICATION REWIND — INCORPORATE AUDITOR FEEDBACK]: '@Auditor' rejected the previous 'mapping.json' "
-                    "and rewound the pipeline to Stage 2 ('AUDIT_FEEDBACK.json' is preserved on disk; invalidated downstream files were cleared). "
-                    "Fix every defect identified in 'AUDIT_FEEDBACK.json' below while honoring the original prompt:\n"
-                    f"  Original User Prompt:\n{orig_u[:2000]}\n"
-                    f"  AUDIT_FEEDBACK.json:\n{fb_txt}"
-                )
-            except Exception:
-                pass
         lines.append(
             "- Stage 2 Contract Mandate: Think concisely at low depth and call 'create(path, file_text)' IMMEDIATELY on Turn 1 when 'mapping.json' does not exist "
             "(NEVER draft full JSON documents in internal reasoning and NEVER output Python generator scripts or JSON blocks in assistant text before calling 'create'; emit '### Stage Briefing' ONLY after '<validation_passed>'). "
             "Lower every SPEC-k into verification_obligations across Hughes's 4-predicate basis (anchor, reference_model, relational_law, postcondition), "
             "exercise ALL entrypoint parameters using coupled multi-argument expressions (e.g. non-autonomous f(t, y) depending simultaneously on both t and y; "
-            "use multi-argument 'lambda t, y: ...', NEVER curried 'lambda t: lambda y: ...'), express float64 expected anchors to full 16-17 significant digits "
-            "(or exact closed-form expressions), ensure every obligation input key is declared in public_interface.entrypoints "
+            "use multi-argument 'lambda t, y: ...', NEVER curried 'lambda t: lambda y: ...'), express expected anchors to full significant digits matching verification_contract.precision "
+            "(16-17 significant digits for float64, 7-8 significant digits for float32, or exact closed-form expressions), ensure every obligation input key is declared in public_interface.entrypoints "
             "(inline metamorphic constants like '2.0 * y' in formal_predicate rather than adding undeclared keys to inputs), format all JSON values as "
             "strict RFC 8259 primitives (use '[1.0]', NEVER bare Python 'np.array([1.0])'), express continuous approximate_tolerance predicates with "
             "'np.allclose(..., rtol=rtol, atol=atol)' or 'math.isclose' (never raw '==' or Python 'max(abs(...))'), "
@@ -1587,22 +1658,33 @@ def handle_subagent_start(payload, user_local_file=None):
                     "implement directly with ZERO redundant 'view' calls on 'mapping.json' or 'manifest.json'."
                 )
         prior_trunc_f = cwd / SCRATCH_DIR_NAME / "prior_truncation_note.txt"
+        last_probe_f = cwd / SCRATCH_DIR_NAME / "last_engineer_probe.txt"
         if prior_trunc_f.is_file():
             try:
                 pt_note = prior_trunc_f.read_text(encoding="utf-8", errors="replace").strip()[:1400]
                 prior_trunc_f.unlink(missing_ok=True)
+                probe_carry = ""
+                if last_probe_f.is_file():
+                    lp_txt = last_probe_f.read_text(encoding="utf-8", errors="replace").strip()[:600]
+                    if lp_txt:
+                        probe_carry = f"\nMost recent empirical `python -c` probe output before compaction:\n{lp_txt}\n"
                 if pt_note:
                     lines.append(
                         "<prior_attempt_diagnosis>\n"
-                        "[FRESH CONTEXT WINDOW AFTER OUTPUT-CAP TRUNCATION — ZERO MENTAL ALGEBRA IN `<|thought|>`]:\n"
+                        "[FRESH CONTEXT WINDOW AFTER OUTPUT-CAP TRUNCATION — TEST FACTORS EMPIRICALLY, NOT IN `<|thought|>`]:\n"
                         "Your prior subagent window hit the 16,384-token output limit deriving multi-operator algebra inside `<|thought|>`. Tail of prior reasoning:\n"
                         f"{pt_note}\n"
-                        "MANDATORY FIRST TOOL CALL (keep `<|thought|>` <= 8 lines): Call `view` on your target `.py` module (or run 1 `<1 s` `./.venv/bin/python -c` numeric check on a 4-element vector to verify adjoint/transpose weights empirically instead of algebraic hand-derivation), then patch ONE function at a time via `edit(path=..., old_str=..., new_str=...)` (or escalate `MANIFEST_DEFECT: ...` / `MAPPING_DEFECT: ...` if an upstream contract is unsolvable).\n"
+                        f"{probe_carry}"
+                        "MANDATORY FIRST TOOL CALL (keep `<|thought|>` <= 8 lines): Call `view` on your target `.py` module (or run 1 `<1 s` `./.venv/bin/python -c` numeric check isolating a single sub-operator on a 4-element vector), then patch ONE function at a time via `edit(path=..., old_str=..., new_str=...)` (or escalate `MANIFEST_DEFECT: ...` / `MAPPING_DEFECT: ...` if an upstream contract is unsolvable).\n"
                         "</prior_attempt_diagnosis>"
                     )
             except Exception:
                 pass
-        e_res = discover_research_inputs(cwd)
+        e_res = discover_research_inputs(
+            cwd,
+            user_request=str(fsm.get("original_user_request") or ""),
+            cfg=cfg_eng,
+        )
         eng_research_txts = [p for p in e_res["text_files"] if p.startswith("research/")]
         if eng_research_txts:
             lines.append(
@@ -1618,17 +1700,18 @@ def handle_subagent_start(payload, user_local_file=None):
             )
         target_exists = bool(declared_mod and (cwd / declared_mod).is_file())
         edit_policy_str = (
-            f"'{declared_mod}' already exists on disk — apply minimal scoped 'edit(path, old_str, new_str)' or 'code_patch.py replace-symbol' (do NOT overwrite with 'create')."
+            f"'{declared_mod}' already exists on disk — apply minimal scoped 'edit(path, old_str, new_str)' or 'code_patch.py replace-symbol' (do NOT overwrite with 'create'), run a quick inline check, and ALWAYS conclude with '### Stage Briefing' followed by '## Subagent Handshake Receipt' (or return 'Status: FAILED' with 'MAPPING_DEFECT: ...' / 'MANIFEST_DEFECT: ...' if the contract is mathematically unsolvable)."
             if target_exists
-            else "Create the initial module via 'create(path, file_text)', then use minimal scoped 'edit' or 'code_patch.py' for any subsequent refinements."
+            else f"Invoke 'create(path, file_text)' FIRST on Turn 1 to persist '{declared_mod or '<target_module>.py'}' on disk (NEVER output Python code blocks or 'create(...)' calls in assistant chat text — chat text is never saved to disk; emit '### Stage Briefing' + '## Subagent Handshake Receipt' ONLY AFTER '<validation_passed>' and your inline smoke check!)."
         )
         lines.append(
             "- Stage 3 Environment, Domain & Editing Invariant: Only create/update 'requirements.txt' and run './.venv/bin/pip install' if importing packages not already available in './.venv/bin/python'. "
             "Write ONLY the exact target_module filename and exact positional parameter names declared in mapping.json (use '_private' names for internal helpers), "
-            "coerce ArrayLike inputs via 'np.asarray', guard rational division poles symmetrically via 'abs(denom) <= 1e-15' (NEVER truncate negative denominators via 'if d <= 0: break'), "
+            "accept ArrayLike via 'np.asarray' on NDArray/sequence parameters while enforcing mapping.json 'precondition_assertions' strictly on scalar types (int, float, complex, bool), "
+            "guard rational division poles symmetrically via 'np.finfo(dtype).eps' (NEVER truncate negative denominators via 'if d <= 0: break'), "
             "use generous finite-precision iteration caps ('max(10 * n, 1000)') when 'tol' is given without 'max_iter', "
             "and place the module-level citation docstring on Line 1 BEFORE 'from __future__ import annotations' (per PEP 257). "
-            f"NEVER create 'test_*.py', 'verify_*.py', or 'smoke_*.py' files; run smoke checks inline via './.venv/bin/python -c \"...\"'. {edit_policy_str}"
+            f"NEVER create 'test_*.py', 'verify_*.py', or 'smoke_*.py' files; run inline checks via './.venv/bin/python -c \"...\"' or heredoc './.venv/bin/python - <<\\'EOF\\''. {edit_policy_str}"
         )
 
     elif agent_name == "Auditor":
@@ -1665,19 +1748,7 @@ def handle_subagent_start(payload, user_local_file=None):
                         atomic_write_text(cache_f, json.dumps(cur_closures, indent=2))
                     except Exception:
                         pass
-        if stage in ("STAGE_1_CRITIC", "STAGE_2_CRITIC"):
-            target_spec_doc = "manifest.json" if stage == "STAGE_1_CRITIC" else "mapping.json"
-            critic_exec_clause = (
-                "run ONE `<1 s` read-only `./.venv/bin/python -c \"import numpy as np; ...\"` toy-vector check on `SPEC-k` equations when applicable, "
-                if stage == "STAGE_1_CRITIC"
-                else "do NOT invoke `bash`, "
-            )
-            lines.append(
-                f"- Local Semantic Spec-Critic Mandate ({stage}): Inspect '{target_spec_doc}' (pre-hydrated below or via 'view'), verify mathematical equations, caller assumptions vs. "
-                f"structural assertions, and schema fidelity, {critic_exec_clause}write '{cwd / 'LOCAL_CRITIC.json'}' via 'create', and IMMEDIATELY emit your Subagent Handshake "
-                "Receipt. Do NOT create 'verify_*.py' or 'VERIFICATION.md' during local spec critique."
-            )
-        else:
+        if stage not in ("STAGE_1_CRITIC", "STAGE_2_CRITIC"):
             existing_ver_files = sorted(p.name for p in cwd.glob("verify_*.py") if p.is_file())
             if existing_ver_files:
                 lines.append(
@@ -1708,7 +1779,11 @@ def handle_subagent_start(payload, user_local_file=None):
         # Load `.pipeline_config.json` (falling back to `DEFAULT_CONFIG` when absent).
         cfg_r = load_pipeline_config(cwd)
         allow_web = bool(cfg_r.get("allow_web_research", True))
-        is_stage1 = stage in ("STAGE_1_SPECIFICATION", "STAGE_1_CRITIC", "CHECKPOINT_1_AWAITING_APPROVAL") or (cwd / "RESEARCH.md").is_file() or (cwd / "manifest.json").is_file()
+        is_stage1 = stage != "STAGE_0_IDEATION" and (
+            stage in ("STAGE_1_SPECIFICATION", "STAGE_1_CRITIC", "CHECKPOINT_1_AWAITING_APPROVAL")
+            or (cwd / "RESEARCH.md").is_file()
+            or (cwd / "manifest.json").is_file()
+        )
         markov_s1_ctx = _is_markovian_stage1_with_research_md(cwd, stage)
         hyd_r = str(((cfg_r.get("experiments") or {}) if isinstance(cfg_r, dict) else {}).get("context_hydration") or "s2_s3_selective_hydration")
         if markov_s1_ctx:
@@ -1728,7 +1803,11 @@ def handle_subagent_start(payload, user_local_file=None):
                     "(do NOT call 'web_fetch' or re-read 'SOURCE_TEXT.md', 'SOURCE_OCR.md', or 'research/*'; extract every closed-form governing and auxiliary sub-equation as atomic 'SPEC-k' items and preserve the full caller input domain)."
                 )
         else:
-            res_inputs = discover_research_inputs(cwd)
+            res_inputs = discover_research_inputs(
+                cwd,
+                user_request=str(fsm.get("original_user_request") or ""),
+                cfg=cfg_r,
+            )
             ocr_file = cwd / "SOURCE_OCR.md"
             text_file = cwd / "SOURCE_TEXT.md"
             has_local_sources = ocr_file.is_file() or text_file.is_file() or bool(res_inputs["text_files"])
@@ -1755,11 +1834,28 @@ def handle_subagent_start(payload, user_local_file=None):
                     if ocr_sz > 18432
                     else " [read via 'view']"
                 )
-                lines.append(f"- Upstream OCR Transcript Pointer: {ocr_file} ({ocr_sz / 1024.0:.1f} KB, sha256: {ocr_hash[:8] if ocr_hash else 'none'}){tag_note}{ocr_chunk_hint}")
+                ocr_only_note = (
+                    " [All in-scope visual assets are ALREADY transcribed in 'SOURCE_OCR.md' and 0 companion text files exist — do NOT call 'glob' or 'view' on 'examples/' or image directories!]"
+                    if not res_inputs["text_files"]
+                    else ""
+                )
+                lines.append(f"- Upstream OCR Transcript Pointer: {ocr_file} ({ocr_sz / 1024.0:.1f} KB, sha256: {ocr_hash[:8] if ocr_hash else 'none'}){tag_note}{ocr_chunk_hint}{ocr_only_note}")
             if res_inputs["text_files"]:
                 lines.append(f"- In-Scope Reference Text Files (workspace-relative paths): {', '.join(res_inputs['text_files'])}")
+            s1_schema_hyd = hyd_r in ("s2_s3_selective_hydration", "epistemic_working_set")
             stage_file_hint = (
-                "Direct Stage 1 Extraction ('manifest.json' without prior 'RESEARCH.md'): read 'schema.json' and local sources via 'view', preserving the full caller input domain."
+                (
+                    "[DISK STATE: SOURCE_TEXT.md=ABSENT, SOURCE_OCR.md=ABSENT, research/=ABSENT; schema.json=PRE-HYDRATED BELOW] "
+                    "Direct Stage 1 Prompt-Grounded Extraction ('manifest.json'): DO NOT call 'view' on 'SOURCE_TEXT.md', 'research/', or 'schema.json' — "
+                    "author 'manifest.json' directly on Turn 1 via 'create' from the user prompt and '<hydrated_schema_summary>' below, preserving the full caller input domain."
+                    if (not has_local_sources and s1_schema_hyd)
+                    else (
+                        "Direct Stage 1 Extraction ('manifest.json'): 'schema.json' required keys are pre-hydrated below (do NOT call 'view' on 'schema.json'); "
+                        "read ONLY the existing local source pointers listed above via 'view', preserving the full caller input domain."
+                        if s1_schema_hyd
+                        else "Direct Stage 1 Extraction ('manifest.json' without prior 'RESEARCH.md'): read 'schema.json' and local sources via 'view', preserving the full caller input domain."
+                    )
+                )
                 if is_stage1
                 else (
                     "Stage 0 Discovery ('RESEARCH.md'): 'research_template.md' required sections are pre-hydrated below (do NOT call 'view' on 'research_template.md' and do NOT read 'schema.json' in Stage 0); read upstream source pointers via 'view' and include a complete Section 5 Specification Extraction Dossier."
@@ -1794,37 +1890,24 @@ def handle_subagent_start(payload, user_local_file=None):
                         "Execute at least one 'web_fetch(url=...)' call against Approved Research Domains above (using Structured Endpoint Hints) "
                         "in your VERY FIRST tool turn BEFORE drafting any candidate table or equations in internal reasoning."
                     )
-        fb_r = cwd / "AUDIT_FEEDBACK.json"
-        if fb_r.is_file():
-            try:
-                fb_r_txt = fb_r.read_text(encoding="utf-8")[:1600]
-                orig_ur = str(fsm.get("original_user_request") or "").strip()
-                lines.append(
-                    "- [UPSTREAM SPECIFICATION REWIND — INCORPORATE AUDITOR FEEDBACK]: '@Auditor' identified a 'MANIFEST_DEFECT' "
-                    "and rewound the pipeline to Stage 1 ('AUDIT_FEEDBACK.json' is preserved on disk; invalidated downstream files were cleared). "
-                    "Rewrite 'manifest.json' fixing the defect below while honoring the original prompt:\n"
-                    f"  Original User Prompt:\n{orig_ur[:2000]}\n"
-                    f"  AUDIT_FEEDBACK.json:\n{fb_r_txt}"
-                )
-            except Exception:
-                pass
         res_target_f = "manifest.json" if is_stage1 else "RESEARCH.md"
         res_persist_note = (
-            f"Apply a minimal scoped 'edit' to existing '{res_target_f}' (do NOT overwrite with 'create')."
+            f"Apply a minimal scoped 'edit' to existing '{cwd / res_target_f}' (do NOT overwrite with 'create')."
             if (cwd / res_target_f).is_file()
-            else f"Create '{res_target_f}' via 'create(path, file_text)'."
+            else f"Invoke 'create(path=\"{cwd / res_target_f}\", file_text=\"...\")' FIRST once sources are read (NEVER output JSON/Markdown drafts in assistant chat text before calling 'create' — chat text is never saved to disk; emit '### Stage Briefing' + '## Subagent Handshake Receipt' ONLY AFTER '<validation_passed>'!)."
         )
         lines.append(
             "- Modality & Persistence Invariant: Raw images/PDFs are blocked by the Modality Firewall (read SOURCE_OCR.md instead). "
-            "Preserve full caller input domains (record textbook convergence conditions under 'assumptions', never narrow caller constraints). "
+            "Preserve full caller input domains (record textbook convergence conditions under 'assumptions', never narrow caller constraints), "
+            "and define EVERY non-standard operator, selector/index map, and domain-support condition appearing in equations explicitly so zero symbols remain undefined. "
             f"If the prompt or local spec mandates exact function headers or '*args', record them in 'manifest.json' -> 'target_interface'. {res_persist_note}"
         )
         res_brief_focus = (
-            "Stage 1 Briefing Focus ('manifest.json' -> Stage 2 of 4): In '### Stage Briefing', summarize ONLY the formal contract locked in 'manifest.json' "
+            "Post-Validation Briefing Format (emit ONLY AFTER '<validation_passed>' on 'manifest.json'): In '### Stage Briefing', summarize ONLY the formal contract locked in 'manifest.json' "
             "(variable domains/shapes/units, structural constraints vs. epistemic assumptions/ambiguities, and why verification_contract rtol/atol/precision fit conditioning) — "
             "do NOT repeat Stage 0's source-discovery story, candidate literature comparisons, or standalone '$$...$$' blocks duplicating the SPEC-k table."
             if is_stage1
-            else "Stage 0 Briefing Focus ('RESEARCH.md' -> Stage 1 of 4): In '### Stage Briefing', summarize source provenance, the primary governing '$$...$$' equation, and candidate literature trade-offs."
+            else "Post-Validation Briefing Format (emit ONLY AFTER '<validation_passed>' on 'RESEARCH.md'): In '### Stage Briefing', summarize source provenance, the primary governing '$$...$$' equation, and candidate literature trade-offs."
         )
         lines.append(f"- {res_brief_focus}")
         lines.append("- Grounding Invariant: Autonomous Grounding Fallback is authorized for foundational textbook algorithms.")
@@ -1841,10 +1924,10 @@ def handle_subagent_start(payload, user_local_file=None):
         ch_st_t0["stage_started_ts"] = time.time()
         pre_target_name = {
             "Scribe": "SOURCE_OCR.md",
-            "Researcher": "manifest.json" if (stage in ("STAGE_1_SPECIFICATION", "STAGE_1_CRITIC") or (cwd / "RESEARCH.md").is_file() or (cwd / "manifest.json").is_file()) else "RESEARCH.md",
+            "Researcher": "manifest.json" if (stage != "STAGE_0_IDEATION" and (stage in ("STAGE_1_SPECIFICATION", "STAGE_1_CRITIC") or (cwd / "RESEARCH.md").is_file() or (cwd / "manifest.json").is_file())) else "RESEARCH.md",
             "Formalist": "mapping.json",
             "Engineer": _get_declared_target_module(cwd) or "",
-            "Auditor": "VERIFICATION.md",
+            "Auditor": "LOCAL_CRITIC.json" if stage in ("STAGE_1_CRITIC", "STAGE_2_CRITIC") else "VERIFICATION.md",
         }.get(str(agent_name or ""), "")
         ch_st_t0["pre_artifact_sha256"] = compute_file_sha256(cwd / pre_target_name) if (pre_target_name and (cwd / pre_target_name).is_file()) else None
         ch_st_t0["recent_readonly_calls"] = []
@@ -1886,7 +1969,7 @@ def handle_subagent_start(payload, user_local_file=None):
         agent_name == "Auditor"
         and stage == "STAGE_4_VERIFICATION"
         and f7_sub in ("two_phase_post_pytest", "strict_blackbox")
-        and not any("<hydrated_public_surface" in ln for ln in lines)
+        and "<hydrated_public_surface module=" not in "\n".join(lines)
     ):
         stub_f7 = _build_public_surface_stub_block(cwd)
         if stub_f7:
@@ -1917,6 +2000,11 @@ def handle_subagent_start(payload, user_local_file=None):
         det_chk = build_deterministic_stage_checklist(cwd, str(agent_name or ""), fsm)
         if det_chk:
             lines.append(det_chk)
+    if str(agent_name or "") in ALLOWED_SUBAGENTS:
+        for extra_blk in _build_specialist_contract_and_feedback_blocks(cwd, str(agent_name or ""), fsm):
+            hdr_tag = extra_blk.split(">", 1)[0] + ">"
+            if hdr_tag not in "\n".join(lines):
+                lines.append(extra_blk)
     wmap_block = build_role_workspace_map(cwd, str(agent_name or ""), fsm)
     if wmap_block:
         lines.append(wmap_block)
@@ -1928,6 +2016,7 @@ __all__ = [
     "_is_stub_function_node",
     "augment_specialist_task_prompt",
     "build_canonical_specialist_task_prompt",
+    "build_compact_specialist_task_header",
     "build_deterministic_stage_checklist",
     "build_role_workspace_map",
     "compile_epistemic_working_set",

@@ -96,6 +96,7 @@ DEFAULT_FSM = {
     "local_critic_attempts": {"s1": 0, "s2": 0},
     "last_verified_pytest": None,
     "original_user_request": "",
+    "owner_session_id": None,
     "mandated_target_module": None,
     "ocr_sha256": None,
     "text_sha256": None,
@@ -129,12 +130,97 @@ EngineerHydrationMode = Literal["dual_json", "unified_build_sheet", "typed_pytho
 EngineerRepairMode = Literal["pointer_full_view", "ast_fault_cone", "ast_fault_cone_replace_symbol"]
 EngineerEscalationMode = Literal["in_window_retry", "handoff_and_contract_escalation"]
 StageChecklistMode = Literal["hook_subagent_start", "off"]
+NumericDomainMode = Literal["real", "real_via_complex", "real_to_complex", "complex_to_real", "complex"]
+PrecisionMode = Literal["float64", "float32", "float16", "bfloat16", "int64", "int32", "arbitrary"]
 
 GOVERNANCE_MODES: tuple[GovernanceMode, ...] = ("strict-4-gate", "streamlined-2-gate", "autonomous-batch")
 STATIC_VALIDATOR_MODES: tuple[StaticValidatorMode, ...] = ("py_compile", "none")
 SCRATCH_RETENTION_MODES: tuple[ScratchRetentionMode, ...] = ("consume-once", "archive-trace")
 LOCAL_SPEC_CRITIC_MODES: tuple[LocalSpecCriticMode, ...] = ("s1_only", "system1_s1_s2", "off", "s2_only", "s1_and_s2")
-EXPERIMENT_ENUM_OPTIONS: dict[str, tuple[str, ...]] = {
+NUMERIC_DOMAIN_MODES: tuple[NumericDomainMode, ...] = (
+    "real",
+    "real_via_complex",
+    "real_to_complex",
+    "complex_to_real",
+    "complex",
+)
+PRECISION_MODES: tuple[PrecisionMode, ...] = (
+    "float64",
+    "float32",
+    "float16",
+    "bfloat16",
+    "int64",
+    "int32",
+    "arbitrary",
+)
+PRECISION_ALIASES: dict[str, PrecisionMode] = {
+    "float64": "float64",
+    "fp64": "float64",
+    "double": "float64",
+    "binary64": "float64",
+    "np_float64": "float64",
+    "ieee_754_64_bit": "float64",
+    "64_bit": "float64",
+    "64bit": "float64",
+    "float": "float64",
+    "float32": "float32",
+    "fp32": "float32",
+    "single": "float32",
+    "single_precision": "float32",
+    "binary32": "float32",
+    "np_float32": "float32",
+    "ieee_754_32_bit": "float32",
+    "32_bit": "float32",
+    "32bit": "float32",
+    "float16": "float16",
+    "fp16": "float16",
+    "half": "float16",
+    "half_precision": "float16",
+    "binary16": "float16",
+    "np_float16": "float16",
+    "16_bit": "float16",
+    "16bit": "float16",
+    "bfloat16": "bfloat16",
+    "bf16": "bfloat16",
+    "int64": "int64",
+    "np_int64": "int64",
+    "integer": "int64",
+    "int": "int64",
+    "int32": "int32",
+    "np_int32": "int32",
+    "arbitrary": "arbitrary",
+    "mpmath": "arbitrary",
+    "decimal": "arbitrary",
+    "fraction": "arbitrary",
+    "exact": "arbitrary",
+}
+NUMERIC_DOMAIN_ALIASES: dict[str, NumericDomainMode] = {
+    "real": "real",
+    "real_to_real": "real",
+    "r": "real",
+    "r_to_r": "real",
+    "float": "real",
+    "float64": "real",
+    "float32": "real",
+    "real_via_complex": "real_via_complex",
+    "real_complex_real": "real_via_complex",
+    "real_internal_complex": "real_via_complex",
+    "real_to_real_via_complex": "real_via_complex",
+    "r_c_r": "real_via_complex",
+    "real_to_complex": "real_to_complex",
+    "r_to_c": "real_to_complex",
+    "real_complex": "real_to_complex",
+    "complex_to_real": "complex_to_real",
+    "c_to_r": "complex_to_real",
+    "complex_real": "complex_to_real",
+    "complex": "complex",
+    "complex_to_complex": "complex",
+    "c": "complex",
+    "c_to_c": "complex",
+    "complex128": "complex",
+    "complex64": "complex",
+}
+EXPERIMENT_ENUM_OPTIONS: dict[str, tuple[str | int, ...]] = {
     "source_ingress_mode": ("strict_research_clobber", "strict_research_aligned", "dual_tier_explicit_promotion"),
     "coordinator_residency": ("e4b_orchestrator", "e4b_slim_context", "unified_26b_s1_s4"),
     "sys1_trigger_policy": ("every_boundary", "rewind_and_s0v_only", "ast_risk_gated"),
@@ -146,6 +232,12 @@ EXPERIMENT_ENUM_OPTIONS: dict[str, tuple[str, ...]] = {
     "engineer_repair_mode": ("pointer_full_view", "ast_fault_cone", "ast_fault_cone_replace_symbol"),
     "engineer_escalation_mode": ("in_window_retry", "handoff_and_contract_escalation"),
     "stage_checklist_mode": ("hook_subagent_start", "off"),
+    "stage4_max_pytest_strikes": (3, 2, 1, 0),
+    "stage2_conditioning_lint": ("on", "off"),
+    "ast7_tolerance_gate": ("on", "off"),
+    "ast8_domain_contraction_gate": ("on", "off"),
+    "numeric_domain_gate": ("on", "off"),
+    "real_domain_boundary_policy": ("dbc_cost_rule", "algebraic_closure_plus_dbc"),
 }
 
 
@@ -182,6 +274,12 @@ DEFAULT_CONFIG = {
         "engineer_repair_mode": "pointer_full_view",
         "engineer_escalation_mode": "handoff_and_contract_escalation",
         "stage_checklist_mode": "hook_subagent_start",
+        "stage4_max_pytest_strikes": 3,
+        "stage2_conditioning_lint": "on",
+        "ast7_tolerance_gate": "on",
+        "ast8_domain_contraction_gate": "on",
+        "numeric_domain_gate": "on",
+        "real_domain_boundary_policy": "algebraic_closure_plus_dbc",
     },
 }
 
@@ -228,6 +326,15 @@ TERMINAL_DENIAL_CLAUSE = "report BLOCKED with `Status: CONDITIONAL_PASS`; do not
 
 
 CHECKPOINT_CTA_TEXT = "Reply `/approve` to continue · `/reset` to start over · or ask a question"
+
+
+STAGE_OUTPUT_CARD_TITLES: dict[str, str] = {
+    "STAGE_0_IDEATION": "Stage 1 of 4 · Research & Discovery",
+    "STAGE_1_SPECIFICATION": "Stage 2 of 4 · Formal Specification",
+    "STAGE_2_MAPPING": "Stage 3 of 4 · Interface & Proof Plan",
+    "STAGE_3_IMPLEMENTATION": "Stage 4 of 4 · Cleanroom Verification",
+    "STAGE_4_VERIFICATION": "Stage 4 of 4 · Cleanroom Verification",
+}
 
 
 CHECKPOINT_STAGE_SPECS: dict[str, tuple[str, str, str]] = {
@@ -634,7 +741,7 @@ def is_subagent_payload(payload: dict[str, object]) -> bool:
 
 
 def _strip_dot_slash_prefix(rel_path: str) -> str:
-    """Normalize a workspace-relative path by removing only leading ``./`` segments.
+    r"""Normalize a workspace-relative path by removing only leading ``./`` segments.
 
     Unlike ``str.lstrip("./")`` this preserves dotfile names such as
     ``.hidden/seal.json``.
@@ -648,6 +755,237 @@ def _strip_dot_slash_prefix(rel_path: str) -> str:
     # Remove leading `./` prefixes without accidentally stripping the leading dot from hidden `.filename` paths.
     return re.sub(r"^(?:\./+)+", "", rel_path.replace("\\", "/"))
 
+
+def normalize_numeric_domain_mode(raw_val: object) -> NumericDomainMode | None:
+    r"""Normalize a raw ``numeric_domain`` value or alias into one of the 5 canonical modes.
+
+    Args:
+        raw_val: Candidate string value from ``manifest.json`` or ``mapping.json``.
+
+    Returns:
+        Canonical ``NumericDomainMode`` string when recognized, otherwise ``None``.
+    """
+    if not isinstance(raw_val, str) or not raw_val.strip():
+        return None
+    key = re.sub(r"[\s\->/]+", "_", raw_val.strip().lower()).strip("_")
+    return NUMERIC_DOMAIN_ALIASES.get(key)
+
+
+def resolve_manifest_numeric_domain(manifest_or_cwd: object) -> NumericDomainMode:
+    r"""Resolve the active 5-mode ``numeric_domain`` from ``manifest.json`` (defaulting to ``'real'``).
+
+    Args:
+        manifest_or_cwd: Parsed ``manifest.json`` dictionary or workspace ``Path``
+            containing ``manifest.json``.
+
+    Returns:
+        One of ``'real'``, ``'real_via_complex'``, ``'real_to_complex'``,
+        ``'complex_to_real'``, or ``'complex'``.
+    """
+    data: dict[str, object] | None = None
+    if isinstance(manifest_or_cwd, dict):
+        data = manifest_or_cwd
+    elif isinstance(manifest_or_cwd, (str, Path)):
+        mp = Path(manifest_or_cwd)
+        if mp.is_dir():
+            mp = mp / "manifest.json"
+        if mp.is_file():
+            try:
+                loaded = json.loads(mp.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                data = None
+    if not isinstance(data, dict):
+        return "real"
+    vc = data.get("verification_contract")
+    if isinstance(vc, dict):
+        explicit = normalize_numeric_domain_mode(vc.get("numeric_domain"))
+        if explicit is not None:
+            return explicit
+    # Infer from explicit Complex / \mathbb{C} variable annotations when numeric_domain was omitted.
+    cx_re = re.compile(r"\bcomplex(?:128|64)?\b|\\mathbb\{C\}|\bComplex\s+Plane\b", re.IGNORECASE)
+    raw_vars = data.get("variables")
+    in_c = False
+    int_c = False
+    out_c = False
+    has_out_role = False
+    unroled_c = False
+    if isinstance(raw_vars, list):
+        for v in raw_vars:
+            if not isinstance(v, dict):
+                continue
+            dom_blob = f"{v.get('domain') or ''} {v.get('computational_type') or ''}"
+            is_c = bool(cx_re.search(dom_blob) or str(v.get("domain") or "").strip() == "C")
+            role = str(v.get("role") or "").strip().lower()
+            if role == "output":
+                has_out_role = True
+                if is_c:
+                    out_c = True
+            elif role in ("input", "parameter"):
+                if is_c:
+                    in_c = True
+            elif role == "internal":
+                if is_c:
+                    int_c = True
+            elif is_c:
+                unroled_c = True
+    if in_c and out_c:
+        return "complex"
+    if in_c and not out_c:
+        return "complex_to_real" if has_out_role else "complex"
+    if not in_c and out_c:
+        return "real_to_complex"
+    if not in_c and not out_c and int_c:
+        return "real_via_complex"
+    if unroled_c:
+        eq_m = str((vc or {}).get("equivalence_mode") or "") if isinstance(vc, dict) else ""
+        return "complex_to_real" if eq_m == "exact_equality" else "complex"
+    return "real"
+
+
+def normalize_precision_mode(raw_val: object) -> PrecisionMode | None:
+    r"""Normalize a raw ``precision`` string or alias into a canonical ``PrecisionMode``.
+
+    Args:
+        raw_val: Candidate precision string from ``manifest.json`` (e.g. ``'float64'``,
+            ``'float32'``, ``'FP32'``, ``'single'``, ``'double'``).
+
+    Returns:
+        Canonical ``PrecisionMode`` when recognized, otherwise ``None``.
+    """
+    if not isinstance(raw_val, str) or not raw_val.strip():
+        return None
+    s = raw_val.strip()
+    if re.fullmatch(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?", s):
+        return None
+    key = re.sub(r"[\s\-./]+", "_", s.lower()).strip("_")
+    return PRECISION_ALIASES.get(key)
+
+
+def resolve_manifest_precision(manifest_or_cwd: object) -> PrecisionMode:
+    r"""Resolve the active ``PrecisionMode`` from ``manifest.json`` (defaulting to ``'float64'``).
+
+    Honors explicit specifications such as ``'float32'``, ``'float16'``, ``'int64'``,
+    ``'int32'``, or ``'arbitrary'`` whenever present in ``verification_contract.precision``.
+
+    Args:
+        manifest_or_cwd: Parsed ``manifest.json`` dictionary or workspace ``Path``
+            containing ``manifest.json``.
+
+    Returns:
+        Canonical ``PrecisionMode`` (defaults to ``'float64'`` when unspecified).
+    """
+    data: dict[str, object] | None = None
+    if isinstance(manifest_or_cwd, dict):
+        data = manifest_or_cwd
+    elif isinstance(manifest_or_cwd, (str, Path)):
+        mp = Path(manifest_or_cwd)
+        if mp.is_dir():
+            mp = mp / "manifest.json"
+        if mp.is_file():
+            try:
+                loaded = json.loads(mp.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                data = None
+    if not isinstance(data, dict):
+        return "float64"
+    vc = data.get("verification_contract")
+    if isinstance(vc, dict):
+        raw_p = vc.get("precision") if vc.get("precision") is not None else vc.get("float_precision")
+        norm_p = normalize_precision_mode(raw_p)
+        if norm_p is not None:
+            return norm_p
+    return "float64"
+
+
+def resolve_numeric_dtype_pair(
+    numeric_domain: str = "real",
+    precision: str = "float64",
+) -> dict[str, object]:
+    r"""Resolve concrete Python/NumPy types, machine epsilon, ULP floor, and Hypothesis bounds for ``(numeric_domain, precision)``.
+
+    Args:
+        numeric_domain: Active ``numeric_domain`` mode (default ``'real'``).
+        precision: Active ``precision`` mode (default ``'float64'``).
+
+    Returns:
+        Dictionary with keys ``numeric_domain``, ``precision``, ``real_array_type``,
+        ``complex_array_type``, ``np_real_dtype``, ``np_complex_dtype``,
+        ``machine_eps``, ``ulp100_rtol_floor``, ``anchor_sig_digits``, and
+        ``default_hypothesis_mag``.
+    """
+    nd = normalize_numeric_domain_mode(numeric_domain) or "real"
+    pr = normalize_precision_mode(precision) or "float64"
+    if pr == "float32":
+        return {
+            "numeric_domain": nd,
+            "precision": pr,
+            "real_array_type": "NDArray[np.float32]",
+            "complex_array_type": "NDArray[np.complex64]",
+            "np_real_dtype": "np.float32",
+            "np_complex_dtype": "np.complex64",
+            "machine_eps": 1.1920929e-7,
+            "ulp100_rtol_floor": 1e-5,
+            "anchor_sig_digits": "7-8",
+            "default_hypothesis_mag": 100.0,
+        }
+    if pr in ("float16", "bfloat16"):
+        return {
+            "numeric_domain": nd,
+            "precision": pr,
+            "real_array_type": "NDArray[np.float16]",
+            "complex_array_type": "NDArray[np.complex64]",
+            "np_real_dtype": "np.float16",
+            "np_complex_dtype": "np.complex64",
+            "machine_eps": 9.765625e-4 if pr == "float16" else 7.8125e-3,
+            "ulp100_rtol_floor": 1e-2,
+            "anchor_sig_digits": "3-4",
+            "default_hypothesis_mag": 10.0,
+        }
+    if pr in ("int64", "int32"):
+        dt_i = "np.int32" if pr == "int32" else "np.int64"
+        return {
+            "numeric_domain": nd,
+            "precision": pr,
+            "real_array_type": f"NDArray[{dt_i}]",
+            "complex_array_type": "NDArray[np.complex128]",
+            "np_real_dtype": dt_i,
+            "np_complex_dtype": "np.complex128",
+            "machine_eps": 0.0,
+            "ulp100_rtol_floor": 0.0,
+            "anchor_sig_digits": "exact",
+            "default_hypothesis_mag": 1000.0,
+        }
+    if pr == "arbitrary":
+        return {
+            "numeric_domain": nd,
+            "precision": pr,
+            "real_array_type": "Sequence[Decimal]",
+            "complex_array_type": "NDArray[np.complex128]",
+            "np_real_dtype": "np.float64",
+            "np_complex_dtype": "np.complex128",
+            "machine_eps": 0.0,
+            "ulp100_rtol_floor": 0.0,
+            "anchor_sig_digits": "arbitrary",
+            "default_hypothesis_mag": 1000.0,
+        }
+    return {
+        "numeric_domain": nd,
+        "precision": "float64",
+        "real_array_type": "NDArray[np.float64]",
+        "complex_array_type": "NDArray[np.complex128]",
+        "np_real_dtype": "np.float64",
+        "np_complex_dtype": "np.complex128",
+        "machine_eps": 2.220446049250313e-16,
+        "ulp100_rtol_floor": 1e-13,
+        "anchor_sig_digits": "16-17",
+        "default_hypothesis_mag": 1000.0,
+    }
+
+
 __all__ = [
     "ALLOWED_SUBAGENTS",
     "APPROVED_SOURCES_FILENAME",
@@ -657,6 +995,7 @@ __all__ = [
     "CHECKPOINT_NEXT_PREVIEWS",
     "CHECKPOINT_PROGRESS_DOTS",
     "CHECKPOINT_STAGE_SPECS",
+    "STAGE_OUTPUT_CARD_TITLES",
     "CONFIG_FILE_NAME",
     "ContextHydrationMode",
     "ContractAndGatesMode",
@@ -677,6 +1016,17 @@ __all__ = [
     "HookContext",
     "LOCAL_SPEC_CRITIC_MODES",
     "LocalSpecCriticMode",
+    "NUMERIC_DOMAIN_ALIASES",
+    "NUMERIC_DOMAIN_MODES",
+    "NumericDomainMode",
+    "PRECISION_ALIASES",
+    "PRECISION_MODES",
+    "PrecisionMode",
+    "normalize_numeric_domain_mode",
+    "normalize_precision_mode",
+    "resolve_manifest_numeric_domain",
+    "resolve_manifest_precision",
+    "resolve_numeric_dtype_pair",
     "REASONING_TRACE_SLOTS",
     "RewindDagPolicy",
     "SCOPED_EDIT_DELIVERABLES",

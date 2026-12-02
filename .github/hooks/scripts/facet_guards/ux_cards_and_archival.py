@@ -3,7 +3,7 @@
 Function Map:
   - Section 1: Interrupted-Run Snapshotting, Engineering Dossier Compiler & Stage 5 Archival (`archive_completed_run`)
   - Section 2: Semantic Archive Recall, Stage 5 Dead-Code Pruning & Integrity Audit (`prune_stage5_artifacts`, `handle_garden_specs`)
-  - Section 3: User-Plane Prose Sanitization, Hash-Bound Briefing Storage & Fallback Summaries (`extract_specialist_stage_briefing`, `sanitize_user_briefing_prose`)
+  - Section 3: User-Plane Prose Sanitization, Hash-Bound Briefing Storage & Fallback Summaries (`extract_specialist_stage_briefing`, `sanitize_user_briefing_prose`, `strip_internal_plane_markers`, `truncate_at_sentence_or_word`)
   - Section 4: Stage Visual Previews, Style A Review Gate Cards, Checkpoint Re-Prompts & `/status` Pulses (`render_checkpoint_briefing_block`)
 
 Copyright 2026 Facet Contributors. Licensed under the Apache License, Version 2.0.
@@ -38,6 +38,7 @@ from .constants_and_context import (
     compute_file_sha256,
     extract_slug_from_file,
     get_copilot_home,
+    resolve_manifest_numeric_domain,
 )
 from .state_locks_and_seals import (
     atomic_write_text,
@@ -1542,8 +1543,9 @@ def _synthesize_fallback_stage_summary(cwd: Path, current_stage: str) -> str:
             ambs = [str(a).strip() for a in (data.get("ambiguities") or []) if str(a).strip()]
             vc = data.get("verification_contract") if isinstance(data.get("verification_contract"), dict) else {}
             eq_mode = str(vc.get("equivalence_mode") or "approximate_tolerance").strip()
-            prec = str(vc.get("precision") or "float64").strip()
-            tol_bits = [f"`precision={prec}`"]
+            nd_c1 = resolve_manifest_numeric_domain(data)
+            prec = str(vc.get("precision") or vc.get("float_precision") or "float64").strip()
+            tol_bits = [f"`domain={nd_c1}`", f"`precision={prec}`"]
             if vc.get("rtol") is not None:
                 tol_bits.append(f"`rtol={vc.get('rtol')}`")
             if vc.get("atol") is not None:
@@ -1707,7 +1709,10 @@ def render_stage_visual_preview(cwd: Path, fsm: dict[str, object]) -> str:
             ambs = raw_amb if isinstance(raw_amb, list) else []
             if ambs:
                 rows.append("")
-                rows.append(f"*Epistemic Provenance Note:* `{len(ambs)}` OCR uncertainty assumption(s) recorded in `ambiguities`.")
+                if (cwd / "SOURCE_OCR.md").is_file():
+                    rows.append(f"*Epistemic Provenance Note:* `{len(ambs)}` OCR uncertainty assumption(s) recorded in `ambiguities`.")
+                else:
+                    rows.append(f"*Specification Note:* `{len(ambs)}` source ambiguity resolution(s) recorded in `ambiguities`.")
             return "\n".join(rows)
 
         if current_stage == "CHECKPOINT_2_AWAITING_APPROVAL":
@@ -1805,6 +1810,37 @@ def render_stage_visual_preview(cwd: Path, fsm: dict[str, object]) -> str:
                 rep_suffix = "" if rep_note.endswith((".", "!", "?")) else "."
                 rows.append(f"*Self-Repair Insight:* {rep_note}{rep_suffix}")
             return "\n".join(rows)
+        if current_stage == "CHECKPOINT_REPAIR_ESCALATION":
+            hist_esc = fsm.get("repair_history") if isinstance(fsm.get("repair_history"), list) else []
+            fb_p_esc = cwd / "AUDIT_FEEDBACK.json"
+            fb_j_esc = json.loads(fb_p_esc.read_text(encoding="utf-8")) if fb_p_esc.is_file() else {}
+            esc_rows = [
+                "| Attempt | Routed To | Classification | Obligation & Root Cause |",
+                "| :---: | :--- | :--- | :--- |",
+            ]
+            for h_e in hist_esc:
+                if not isinstance(h_e, dict):
+                    continue
+                att_e = h_e.get("attempt", "?")
+                spec_e = str(h_e.get("specialist") or "Specialist")
+                cls_e = ", ".join(str(c) for c in (h_e.get("classifications") or ["DEFECT"]))
+                oids_e = ", ".join(str(o) for o in (h_e.get("obligation_ids") or []) if str(o))
+                raw_dg_e = re.sub(r"@(?:Facet|Orchestrator|Scribe|Researcher|Formalist|Engineer|Auditor)\b\s*", "", str(h_e.get("diagnosis") or "")).strip()
+                diag_e = truncate_at_sentence_or_word(raw_dg_e, 180)
+                cell_e = (f"**{_escape_md_cell(oids_e)}:** {_escape_md_cell(diag_e)}" if oids_e else _escape_md_cell(diag_e))
+                esc_rows.append(f"| `{att_e}` | `{_escape_md_cell(spec_e)}` | `{_escape_md_cell(cls_e)}` | {cell_e} |")
+            if len(esc_rows) == 2 and isinstance(fb_j_esc, dict):
+                for f_item in (fb_j_esc.get("failures") or [])[:4]:
+                    if isinstance(f_item, dict):
+                        oid_f = str(f_item.get("obligation_id") or "OBL")
+                        cls_f = str(f_item.get("failure_classification") or fb_j_esc.get("failure_classification") or "DEFECT")
+                        raw_dg_f = re.sub(r"@(?:Facet|Orchestrator|Scribe|Researcher|Formalist|Engineer|Auditor)\b\s*", "", str(f_item.get("diagnosis") or "")).strip()
+                        dg_f = truncate_at_sentence_or_word(raw_dg_f, 180)
+                        esc_rows.append(f"| `final` | `Supervisor` | `{_escape_md_cell(cls_f)}` | **{_escape_md_cell(oid_f)}:** {_escape_md_cell(dg_f)} |")
+            if len(esc_rows) > 2:
+                esc_rows.append("")
+                esc_rows.append("*Escalation Guidance:* Inspect `AUDIT_FEEDBACK.json` to adjust tolerances/assumptions or reply `/reset` to restart cleanly.")
+                return "\n".join(esc_rows)
     except Exception:
         return ""
     return ""
@@ -1888,8 +1924,11 @@ def render_stage5_topic_result_briefing(
             guarantees.append(f"`{p_type}`: {desc}" if p_type else desc)
 
     vc = man_data.get("verification_contract") if isinstance(man_data.get("verification_contract"), dict) else {}
+    nd_s5 = resolve_manifest_numeric_domain(man_data)
+    prec_s5 = str(vc.get("precision") or vc.get("float_precision") or "float64").strip()
     tol_bits = [
-        f"precision={vc.get('precision')}" if vc.get("precision") else "",
+        f"domain={nd_s5}",
+        f"precision={prec_s5}" if prec_s5 else "",
         f"rtol={vc.get('rtol')}" if vc.get("rtol") is not None else "",
         f"atol={vc.get('atol')}" if vc.get("atol") is not None else "",
     ]
@@ -1923,7 +1962,7 @@ def render_stage5_topic_result_briefing(
     src_clause = f" (grounded in {src_link})" if src_link else ""
     lead_para = f"**{concept_name}**{src_clause} has been specified, implemented, verified in a black-box cleanroom suite, and cryptographically sealed."
     if domain_notes:
-        lead_para = f"{lead_para} {domain_notes[0][:260]}"
+        lead_para = f"{lead_para} {truncate_at_sentence_or_word(domain_notes[0], 320)}"
     lines: list[str] = [lead_para]
     if primary_eq:
         lines.append(f"\n$$\n{primary_eq}\n$$")
@@ -1934,7 +1973,9 @@ def render_stage5_topic_result_briefing(
     if anchor_note:
         proof_sentences.append(f"{anchor_note}.")
     if guarantees:
-        proof_sentences.append("Verified properties include " + "; ".join(guarantees[:4]) + ".")
+        clean_guars = [str(g).strip().rstrip(".") for g in guarantees[:4] if str(g).strip()]
+        if clean_guars:
+            proof_sentences.append("Verified properties include " + "; ".join(clean_guars) + ".")
     if rep_note:
         proof_sentences.append(f"During verification, {rep_note}")
     if proof_sentences:
@@ -1959,7 +2000,43 @@ def render_stage5_topic_result_briefing(
         f"@Facet Build a downstream composite specification importing verified module specs/{slug_val} and prove end-to-end coupling invariants.\n"
         "```"
     )
-    return "\n".join(lines)
+    return strip_internal_plane_markers("\n".join(lines))
+
+
+_INTERNAL_UX_BLOCK_STRIP_RE = re.compile(
+    r"<(?P<tag>hypervisor_directive|hypervisor_context|subagent_directive|subagent_context|checkpoint_briefing|checkpoint_reprompt|checkpoint_gate|stage_anchor|stage_checklist|validation_error|validation_passed|failure_diagnostic|failure_recovery|workspace_map|hydrated_artifact|hydrated_schema_summary|hydrated_public_surface|ocr_staging_ready|ocr_plate_progress|ocr_plate_viewed|vector_glyph_anchor|compaction_state_anchor|local_critic_feedback|local_critic_mandate|audit_rewind_feedback|resolved_audit_note|stage4_handback_mandate)\b[^>]*>[\s\S]*?</(?P=tag)>",
+    re.IGNORECASE,
+)
+_INTERNAL_UX_TAG_LINE_RE = re.compile(
+    r"(?:^\s*Denied by preToolUse hook:.*$|</?(?:hypervisor_directive|hypervisor_context|subagent_directive|subagent_context|checkpoint_briefing|checkpoint_reprompt|checkpoint_gate|archival_complete|reset_complete|status_pulse|recovery_notice|stage_anchor|stage_checklist|validation_error|validation_passed|failure_diagnostic|failure_recovery|workspace_map|hydrated_artifact|hydrated_schema_summary|hydrated_public_surface|ocr_staging_ready|ocr_plate_progress|ocr_plate_viewed|vector_glyph_anchor|compaction_state_anchor|stage4_handback_mandate)\b[^>]*>)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def strip_internal_plane_markers(text: str) -> str:
+    r"""Deterministically strip any internal hook XML envelopes, Gemma channel tokens, or preToolUse denial lines from user-plane Markdown."""
+    cleaned = _INTERNAL_UX_BLOCK_STRIP_RE.sub("", str(text or ""))
+    cleaned = _INTERNAL_UX_TAG_LINE_RE.sub("", cleaned)
+    cleaned = re.sub(r"<\|channel>[a-z_]*|<\|?channel\|?>|<\|?turn\|?>", "", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
+def truncate_at_sentence_or_word(text: str, max_chars: int = 320) -> str:
+    r"""Truncate prose cleanly at a sentence boundary (preferred) or word boundary without mid-word cutoffs."""
+    s = re.sub(r"\s+", " ", str(text or "").strip())
+    if len(s) <= max_chars:
+        return s
+    window = s[:max_chars]
+    # Prefer the last sentence terminator (`. `, `! `, `? `) past 45% of max_chars
+    best_sent = max(window.rfind(". "), window.rfind("! "), window.rfind("? "))
+    if best_sent >= int(max_chars * 0.45):
+        return window[: best_sent + 1].strip()
+    if window.endswith((".", "!", "?")):
+        return window.strip()
+    last_sp = window.rfind(" ")
+    cut = window[:last_sp].rstrip(",;:- ") if last_sp > 0 else window.rstrip(",;:- ")
+    return cut + "..."
 
 
 def _render_review_gate_card_lines(
@@ -2105,7 +2182,7 @@ def render_checkpoint_briefing_block(cwd: Path, fsm: dict[str, object]) -> str:
     art_link = format_chat_file_link(art_name, art_path)
     sha_badge = f"`sha256: {art_sha[:12]}`" if art_sha != "missing" else "`missing on disk`"
     body_parts.append("\n".join(_render_review_gate_card_lines(label, dots, f"{art_link} · {sha_badge}", next_preview)))
-    return "\n\n".join(body_parts)
+    return strip_internal_plane_markers("\n\n".join(body_parts))
 
 
 def render_checkpoint_reprompt_block(cwd: Path, fsm: dict[str, object], raw_prompt: str) -> str:
@@ -2207,6 +2284,8 @@ def render_checkpoint_reprompt_block(cwd: Path, fsm: dict[str, object], raw_prom
     return "\n".join(lines)
 
 __all__ = [
+    "strip_internal_plane_markers",
+    "truncate_at_sentence_or_word",
     "_briefing_content_tokens",
     "_briefing_exceeds_prior_overlap",
     "_humanize_predicate_basis",
